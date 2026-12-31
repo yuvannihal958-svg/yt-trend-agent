@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -38,10 +39,10 @@ RETRIABLE_HTTP_STATUS_CODES = {500, 502, 503, 504}
 
 
 def _clean_secret(value: str | None) -> str:
-    """Strip accidental whitespace, newlines, or surrounding quotes from env secrets."""
-    raw = (value or "").strip()
+    """Strip all accidental whitespace, newlines (including wrapped pastes), or quotes from env secrets."""
+    raw = re.sub(r"\s+", "", value or "")
     if len(raw) >= 2 and ((raw[0] == '"' and raw[-1] == '"') or (raw[0] == "'" and raw[-1] == "'")):
-        raw = raw[1:-1].strip()
+        raw = raw[1:-1]
     return raw
 
 

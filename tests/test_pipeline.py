@@ -113,7 +113,7 @@ class TestPipelineInvariants(unittest.TestCase):
             {
                 "YOUTUBE_CLIENT_ID": "  cid_123\n",
                 "YOUTUBE_CLIENT_SECRET": '"csec_456"',
-                "YOUTUBE_REFRESH_TOKEN": " rtok_789\r\n",
+                "YOUTUBE_REFRESH_TOKEN": " rtok_\r\n 789 \t",
             },
             clear=False,
         ):
