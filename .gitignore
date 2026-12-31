@@ -1,0 +1,36 @@
+# Never commit secrets or OAuth credential files
+.env
+.env.*
+!.env.example
+client_secrets.json
+client_secret*.json
+token.json
+credentials.json
+*oauth*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Runtime artifacts
+runs/latest/*.mp4
+runs/latest/*.wav
+runs/latest/*.mp3
+runs/latest/*.png
+runs/latest/*.jpg
+runs/latest/frames/
+runs/latest/audio/
+runs/latest/*.json
+runs/latest/*.md
+!runs/latest/.gitkeep
+runs/archive/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
