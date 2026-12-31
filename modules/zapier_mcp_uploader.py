@@ -1,19 +1,22 @@
-"""Stage 5: Zapier MCP Uploader (Upload Video + Update Video Thumbnail).
+"""Stage 5: Direct YouTube Data API v3 Uploader (Resumable Video + Thumbnail).
 
-Routes all YouTube upload/thumbnail/update mutations strictly through the connected
-Zapier MCP server (https://mcp.zapier.com/api/v1/connect). Zero Google OAuth
-client_secrets.json or token.json files are ever used or stored in this repository.
+Authenticates purely via environment variables / GitHub Secrets:
+- YOUTUBE_CLIENT_ID
+- YOUTUBE_CLIENT_SECRET
+- YOUTUBE_REFRESH_TOKEN
+
+Uses `google-api-python-client` and `google-auth-oauthlib` compatible OAuth2
+credentials. ZERO `client_secrets.json` or `token.json` files are ever stored
+in this repository.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import re
+import random
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from modules.utils import (
     get_logger,
@@ -24,372 +27,162 @@ from modules.utils import (
     write_json,
 )
 
-logger = get_logger("zapier_mcp_uploader")
+logger = get_logger("youtube_uploader")
 
-VIDEO_ID_RE = re.compile(r"(?:youtu\.be/|v=|shorts/|\"video_id\"\s*:\s*\"|\"id\"\s*:\s*\")([A-Za-z0-9_-]{11})")
-
-
-def _sanitize_mcp_token(raw_token: str) -> tuple[str, list[str]]:
-    """Strip accidental whitespace, newlines, quotes, 'Bearer ' prefix, or URL wrapper.
-
-    Returns (cleaned_token, list_of_normalizations_applied) without ever exposing token contents.
-    """
-    notes: list[str] = []
-    tok = raw_token or ""
-    if any(ch.isspace() for ch in tok):
-        tok = re.sub(r"\s+", "", tok)
-        notes.append("stripped_whitespace_or_newlines")
-    if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
-        tok = tok[1:-1]
-        notes.append("stripped_surrounding_quotes")
-    raw_stripped = raw_token.strip().strip('"').strip("'")
-    if re.match(r"^bearer(?:\s+|:)\s*", raw_stripped, flags=re.IGNORECASE):
-        stripped = re.sub(r"^bearer(?:\s+|:)\s*", "", raw_stripped, flags=re.IGNORECASE)
-        stripped = re.sub(r"\s+", "", stripped)
-        if stripped and stripped != tok:
-            tok = stripped
-            notes.append("stripped_bearer_prefix")
-    # Handle case where a user pasted the full embed URL `https://mcp.zapier.com/api/v1/connect?token=...`
-    if tok.startswith("http://") or tok.startswith("https://"):
-        parsed = urlparse(tok)
-        qs = parse_qs(parsed.query)
-        if "token" in qs and qs["token"]:
-            tok = re.sub(r"\s+", "", qs["token"][0])
-            notes.append("extracted_from_url_query")
-    return tok, notes
+YOUTUBE_OAUTH_TOKEN_URI = "https://oauth2.googleapis.com/token"
+DEFAULT_YOUTUBE_SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube",
+]
+RETRIABLE_HTTP_STATUS_CODES = {500, 502, 503, 504}
 
 
-def _build_token_url(endpoint_url: str, token: str) -> str:
-    """Append `?token=<token>` safely to the MCP endpoint URL (fallback transport only)."""
-    parsed = urlparse(endpoint_url)
-    qs = parse_qs(parsed.query, keep_blank_values=True)
-    qs["token"] = [token]
-    return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+def _clean_secret(value: str | None) -> str:
+    """Strip accidental whitespace, newlines, or surrounding quotes from env secrets."""
+    raw = (value or "").strip()
+    if len(raw) >= 2 and ((raw[0] == '"' and raw[-1] == '"') or (raw[0] == "'" and raw[-1] == "'")):
+        raw = raw[1:-1].strip()
+    return raw
 
 
-def _redact_token(text: str, token: str) -> str:
-    """Ensure the secret token never appears in logs or exception messages."""
-    if not text or not token:
-        return text
-    return text.replace(token, "***")
+def get_oauth_env_credentials(scopes: list[str] | None = None) -> tuple[str, str, str]:
+    """Read and validate required YouTube OAuth environment variables."""
+    client_id = _clean_secret(os.getenv("YOUTUBE_CLIENT_ID"))
+    client_secret = _clean_secret(os.getenv("YOUTUBE_CLIENT_SECRET"))
+    refresh_token = _clean_secret(os.getenv("YOUTUBE_REFRESH_TOKEN"))
 
+    missing: list[str] = []
+    if not client_id:
+        missing.append("YOUTUBE_CLIENT_ID")
+    if not client_secret:
+        missing.append("YOUTUBE_CLIENT_SECRET")
+    if not refresh_token:
+        missing.append("YOUTUBE_REFRESH_TOKEN")
 
-class ZapierMCPClient:
-    """Minimal Streamable HTTP JSON-RPC 2.0 client for Zapier MCP.
-
-    Official Zapier MCP docs support `Authorization: Bearer <token>` (recommended)
-    and `?token=<token>` query parameter over Streamable HTTP.
-    """
-
-    def __init__(self, endpoint_url: str, token: str, timeout: int = 90, max_retries: int = 3) -> None:
-        self.endpoint_url = endpoint_url.strip()
-        cleaned_token, norm_notes = _sanitize_mcp_token(token)
-        self.token = cleaned_token
-        self.token_notes = norm_notes
-        self.auth_mode = "bearer_header"  # switches to "query_param" only if fallback succeeds
-        self.timeout = timeout
-        self.max_retries = max_retries
-        self.session_id: str | None = None
-        self._req_id = 0
-        self._tools_cache: list[dict[str, Any]] | None = None
-        if norm_notes:
-            logger.info("Normalized ZAPIER_MCP_TOKEN (%s); final length=%d.", ", ".join(norm_notes), len(self.token))
-
-    def _next_id(self) -> int:
-        self._req_id += 1
-        return self._req_id
-
-    def _headers(self, include_bearer: bool = True) -> dict[str, str]:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        if include_bearer:
-            headers["Authorization"] = f"Bearer {self.token}"
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
-        return headers
-
-    def _parse_response_body(self, resp: Any) -> dict[str, Any]:
-        """Parse either plain JSON or SSE (`text/event-stream`) Streamable HTTP MCP response."""
-        content_type = (resp.headers.get("Content-Type") or "").lower()
-        text = resp.text or ""
-        if "text/event-stream" in content_type or text.lstrip().startswith("event:") or text.lstrip().startswith("data:"):
-            last_json: dict[str, Any] = {}
-            for line in text.splitlines():
-                if line.startswith("data:"):
-                    raw = line[5:].strip()
-                    if not raw or raw == "[DONE]":
-                        continue
-                    try:
-                        parsed = json.loads(raw)
-                        if isinstance(parsed, dict):
-                            last_json = parsed
-                    except json.JSONDecodeError:
-                        continue
-            if last_json:
-                return last_json
-            raise RuntimeError(f"Unparseable SSE response from Zapier MCP: {text[:400]}")
-        return resp.json() if text.strip() else {}
-
-    def _rpc(self, method: str, params: dict[str, Any] | None = None, is_notification: bool = False) -> dict[str, Any]:
-        import requests
-
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            payload["params"] = params
-        if not is_notification:
-            payload["id"] = self._next_id()
-
-        last_err: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                use_bearer = self.auth_mode == "bearer_header"
-                target_url = self.endpoint_url if use_bearer else _build_token_url(self.endpoint_url, self.token)
-                resp = requests.post(
-                    target_url,
-                    headers=self._headers(include_bearer=use_bearer),
-                    json=payload,
-                    timeout=self.timeout,
-                )
-                # One-shot fallback: Zapier docs also accept `?token=<token>` in case a proxy strips Authorization
-                if resp.status_code == 401 and use_bearer and "token=" not in self.endpoint_url:
-                    logger.warning(
-                        "Zapier MCP returned 401 with Authorization: Bearer header; retrying once with ?token= query parameter..."
-                    )
-                    fallback_resp = requests.post(
-                        _build_token_url(self.endpoint_url, self.token),
-                        headers=self._headers(include_bearer=False),
-                        json=payload,
-                        timeout=self.timeout,
-                    )
-                    if fallback_resp.status_code != 401:
-                        self.auth_mode = "query_param"
-                        resp = fallback_resp
-                    else:
-                        # Preserve primary response details for diagnostics
-                        resp = fallback_resp
-
-                sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
-                if sid:
-                    self.session_id = sid
-                if resp.status_code == 401:
-                    www_auth = _redact_token(resp.headers.get("WWW-Authenticate", ""), self.token)
-                    body_excerpt = _redact_token((resp.text or "")[:300].strip(), self.token)
-                    notes_str = f" normalizations={self.token_notes}" if self.token_notes else ""
-                    raise RuntimeError(
-                        f"Zapier MCP returned 401 Unauthorized on both 'Authorization: Bearer' and '?token=' "
-                        f"(token_length={len(self.token)},{notes_str} www_authenticate='{www_auth}', body='{body_excerpt}'). "
-                        "Generate a fresh MCP connection token at https://mcp.zapier.com "
-                        "(Select your server -> Settings -> API token -> Generate token) and update GitHub Secret ZAPIER_MCP_TOKEN."
-                    )
-                resp.raise_for_status()
-                if is_notification or resp.status_code == 202:
-                    return {}
-                body = self._parse_response_body(resp)
-                if "error" in body and body["error"]:
-                    raise RuntimeError(f"Zapier MCP RPC error in '{method}': {body['error']}")
-                return body.get("result", body)
-            except Exception as exc:
-                last_err = exc
-                if attempt < self.max_retries and "401 Unauthorized" not in str(exc):
-                    wait_s = 2 ** attempt
-                    logger.warning("Zapier MCP '%s' attempt %d failed (%s); retrying in %ds...", method, attempt, exc, wait_s)
-                    time.sleep(wait_s)
-                else:
-                    raise
-        raise RuntimeError(f"Zapier MCP call failed: {last_err}")
-
-    def initialize(self) -> dict[str, Any]:
-        """Perform standard MCP initialize handshake."""
-        result = self._rpc(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "ap-ts-shorts-explainer-agent", "version": "1.0.0"},
-            },
-        )
-        try:
-            self._rpc("notifications/initialized", is_notification=True)
-        except Exception:
-            pass
-        return result
-
-    def list_tools(self) -> list[dict[str, Any]]:
-        """List tools exposed by the connected Zapier MCP server."""
-        if self._tools_cache is None:
-            result = self._rpc("tools/list", {})
-            self._tools_cache = result.get("tools", []) if isinstance(result, dict) else []
-        return self._tools_cache
-
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Call a named MCP tool via JSON-RPC `tools/call`."""
-        return self._rpc("tools/call", {"name": name, "arguments": arguments})
-
-    def invoke_youtube_action(
-        self,
-        action_label: str,
-        payload: dict[str, Any],
-        is_write: bool = True,
-        exact_tool_name: str | None = None,
-    ) -> dict[str, Any]:
-        """Invoke a Zapier YouTube action using exact tool_name, direct tool, or meta-tools."""
-        tools = self.list_tools()
-        tool_names = [t.get("name", "") for t in tools]
-        meta_tool = "execute_zapier_write_action" if is_write else "execute_zapier_read_action"
-
-        # 1. Preferred: Zapier MCP v2 meta-tool with collision-safe exact `tool_name`
-        if meta_tool in tool_names and exact_tool_name:
-            logger.info("Invoking Zapier MCP '%s' with tool_name='%s'", meta_tool, exact_tool_name)
-            return self.call_tool(
-                meta_tool,
-                {
-                    "tool_name": exact_tool_name,
-                    "params": payload,
-                },
-            )
-
-        normalized_label = re.sub(r"[^a-z0-9]+", "_", action_label.lower()).strip("_")
-
-        # 2. Direct tool match (e.g. youtube_upload_video)
-        for name in tool_names:
-            norm = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-            if exact_tool_name and name == exact_tool_name:
-                logger.info("Invoking direct Zapier MCP tool: %s", name)
-                return self.call_tool(name, payload)
-            if "youtube" in norm and normalized_label in norm:
-                logger.info("Invoking direct Zapier MCP tool: %s", name)
-                return self.call_tool(name, payload)
-
-        # 3. Fallback to Zapier dynamic meta-tool by app/action
-        if meta_tool in tool_names:
-            logger.info("Invoking Zapier MCP meta-tool '%s' for YouTube '%s'", meta_tool, action_label)
-            return self.call_tool(
-                meta_tool,
-                {
-                    "app": "YouTube",
-                    "action": action_label,
-                    "instructions": f"Execute YouTube {action_label} with the provided parameters.",
-                    "params": payload,
-                },
-            )
-
-        # 4. Last fallback: generic action name match
-        for name in tool_names:
-            norm = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-            if normalized_label in norm:
-                logger.info("Invoking matched Zapier MCP tool: %s", name)
-                return self.call_tool(name, payload)
-
+    if missing:
         raise RuntimeError(
-            f"Could not find Zapier MCP tool for YouTube '{action_label}'. "
-            f"Available tools: {tool_names}. Enable 'YouTube: {action_label}' at https://mcp.zapier.com."
+            f"Missing required YouTube OAuth environment variable(s): {', '.join(missing)}. "
+            "Set YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, and YOUTUBE_REFRESH_TOKEN in "
+            "GitHub Repository Secrets (do NOT commit client_secrets.json or token.json)."
         )
+    return client_id, client_secret, refresh_token
 
 
-def _extract_video_id(result: Any) -> str | None:
-    """Best-effort extraction of an 11-char YouTube video ID from Zapier MCP tool output."""
-    if isinstance(result, dict):
-        for key in ("video_id", "videoId", "id"):
-            val = result.get(key)
-            if isinstance(val, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", val):
-                return val
-        for nested in result.values():
-            found = _extract_video_id(nested)
-            if found:
-                return found
-    elif isinstance(result, list):
-        for item in result:
-            found = _extract_video_id(item)
-            if found:
-                return found
-    elif isinstance(result, str):
-        # Attempt JSON parse if MCP returned text content containing JSON
+def build_youtube_client(scopes: list[str] | None = None) -> Any:
+    """Build an authenticated YouTube Data API v3 resource using env-var OAuth2 credentials."""
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    client_id, client_secret, refresh_token = get_oauth_env_credentials(scopes)
+    effective_scopes = scopes or DEFAULT_YOUTUBE_SCOPES
+
+    credentials = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri=YOUTUBE_OAUTH_TOKEN_URI,
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=effective_scopes,
+    )
+    credentials.refresh(Request())
+    return build("youtube", "v3", credentials=credentials, cache_discovery=False)
+
+
+def _resumable_upload(request: Any, max_retries: int = 5) -> dict[str, Any]:
+    """Execute a YouTube Data API v3 resumable upload with exponential backoff."""
+    from googleapiclient.errors import HttpError
+
+    response: dict[str, Any] | None = None
+    retries = 0
+    while response is None:
         try:
-            parsed = json.loads(result)
-            found = _extract_video_id(parsed)
-            if found:
-                return found
-        except json.JSONDecodeError:
-            pass
-        m = VIDEO_ID_RE.search(result)
-        if m:
-            return m.group(1)
-    return None
+            status, response = request.next_chunk()
+            if status is not None:
+                logger.info("Upload progress: %d%%", int(status.progress() * 100))
+        except HttpError as exc:
+            if exc.resp is not None and exc.resp.status in RETRIABLE_HTTP_STATUS_CODES:
+                retries += 1
+                if retries > max_retries:
+                    raise
+                sleep_s = min(60.0, (2 ** retries) + random.uniform(0.0, 1.0))
+                logger.warning("Retriable HTTP %s during upload; sleeping %.1fs (retry %d/%d)...", exc.resp.status, sleep_s, retries, max_retries)
+                time.sleep(sleep_s)
+            else:
+                raise
+    return response
 
 
-def _resolve_media_urls(config: dict[str, Any], video_path: Path, thumbnail_path: Path) -> tuple[str | None, str | None, str]:
-    """Resolve publicly reachable URLs required by Zapier's YouTube Upload/Thumbnail actions."""
-    pub_video = os.getenv("PUBLIC_VIDEO_URL", "").strip()
-    pub_thumb = os.getenv("PUBLIC_THUMBNAIL_URL", "").strip()
-    if pub_video:
-        return pub_video, (pub_thumb or None), "env_public_urls"
+def _build_video_body(seo_pack: dict[str, Any], yt_cfg: dict[str, Any], privacy_status: str) -> dict[str, Any]:
+    """Construct the YouTube `videos.insert` request body respecting Shorts metadata constraints."""
+    tags = [t.strip() for t in seo_pack.get("tags", []) if t.strip()]
+    # Defensive <500 char tags guard matching YouTube's server-side validation
+    trimmed_tags: list[str] = []
+    running = 0
+    for tag in tags:
+        cost = len(tag) + (2 if trimmed_tags else 0)
+        if running + cost >= 500:
+            break
+        trimmed_tags.append(tag)
+        running += cost
 
-    mode = config.get("zapier_mcp", {}).get("media_upload_mode", "auto")
-    if mode == "local_path":
-        return str(video_path), str(thumbnail_path), "local_path"
+    return {
+        "snippet": {
+            "title": seo_pack["title"],
+            "description": seo_pack["description"],
+            "tags": trimmed_tags,
+            "categoryId": str(seo_pack.get("category_id", "25")),
+            "defaultLanguage": yt_cfg.get("default_language", "en-IN"),
+            "defaultAudioLanguage": yt_cfg.get("default_audio_language", "en-IN"),
+        },
+        "status": {
+            "privacyStatus": privacy_status,
+            "selfDeclaredMadeForKids": bool(yt_cfg.get("made_for_kids", False)),
+            "embeddable": True,
+            "publicStatsViewable": True,
+        },
+    }
 
-    return None, None, "unhosted_local_files"
+
+def _infer_thumbnail_mimetype(thumbnail_path: Path) -> str:
+    return "image/jpeg" if thumbnail_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
 
 
-def run_zapier_mcp_uploader(
+def run_youtube_uploader(
     config: dict[str, Any],
     dry_run: bool = False,
     skip_upload: bool = False,
     seo_pack_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute Stage 5: upload Short as 'private' and optionally set custom thumbnail via Zapier MCP."""
+    """Execute Stage 5: resumable upload as 'private' and optional custom thumbnail via YouTube Data API v3."""
     runs_dir = resolve_path(config.get("project", {}).get("runs_dir", "runs/latest"))
-    mcp_cfg = config.get("zapier_mcp", {})
+    yt_cfg = config.get("youtube_upload", config.get("zapier_mcp", {}))
     vg_cfg = config.get("video_generator", {})
 
-    endpoint_url = os.getenv("ZAPIER_MCP_URL", "").strip() or mcp_cfg.get(
-        "endpoint_url", "https://mcp.zapier.com/api/v1/connect"
-    )
-    token_env = mcp_cfg.get("token_env_var", "ZAPIER_MCP_TOKEN")
-    token, _ = _sanitize_mcp_token(os.getenv(token_env, ""))
-    upload_action = mcp_cfg.get("upload_action_name", "Upload Video")
-    upload_tool_name = mcp_cfg.get("upload_tool_name", "youtube_upload_video")
-    thumb_action = mcp_cfg.get("thumbnail_action_name", "Update Video Thumbnail")
-    thumb_tool_name = mcp_cfg.get("thumbnail_tool_name", "youtube_update_video_thumbnail")
-    initial_privacy = mcp_cfg.get("initial_privacy_status", "private")
+    initial_privacy = yt_cfg.get("initial_privacy_status", "private")
     phone_verified = parse_bool_env(
-        "CHANNEL_PHONE_VERIFIED", bool(mcp_cfg.get("channel_phone_verified", True))
+        "CHANNEL_PHONE_VERIFIED", bool(yt_cfg.get("channel_phone_verified", True))
     )
+    chunk_size = int(yt_cfg.get("chunk_size_bytes", 5 * 1024 * 1024))
+    max_retries = int(yt_cfg.get("max_retries", 5))
+    scopes = list(yt_cfg.get("oauth_scopes", DEFAULT_YOUTUBE_SCOPES))
 
     video_path = resolve_path(vg_cfg.get("output_video", "runs/latest/output.mp4"))
     thumbnail_path = resolve_path(vg_cfg.get("output_thumbnail", "runs/latest/thumbnail.png"))
     seo_file = seo_pack_path or (runs_dir / "seo_pack.json")
-    log_path = resolve_path(mcp_cfg.get("upload_log_path", "runs/latest/upload_log.json"))
+    log_path = resolve_path(yt_cfg.get("upload_log_path", "runs/latest/upload_log.json"))
 
     seo_pack = read_json(seo_file)
-    pub_video_url, pub_thumb_url, media_strategy = _resolve_media_urls(config, video_path, thumbnail_path)
-
-    # Zapier YouTube `youtube_upload_video` declares `tags` as list of strings
-    # (already verified <500 chars when comma-joined by seo_generator.py).
-    upload_payload = {
-        "video": pub_video_url or str(video_path),
-        "title": seo_pack["title"],
-        "description": seo_pack["description"],
-        "privacy_status": initial_privacy,
-        "tags": list(seo_pack.get("tags", [])),
-        "category_id": str(seo_pack.get("category_id", "25")),
-        "made_for_kids": bool(mcp_cfg.get("made_for_kids", False)),
-        "default_language": mcp_cfg.get("default_language", "en-IN"),
-    }
+    body = _build_video_body(seo_pack, yt_cfg, privacy_status=initial_privacy)
 
     if dry_run or skip_upload:
         reason = "dry_run" if dry_run else "skip_upload"
         log_record = {
             "generated_at": utc_now_iso(),
             "mode": reason,
-            "transport": "zapier_mcp",
-            "endpoint_url": endpoint_url,
+            "transport": "youtube_data_api_v3",
+            "auth_mode": "oauth2_env_vars",
             "oauth_files_used": False,
-            "upload_action": upload_action,
-            "thumbnail_action": thumb_action,
-            "media_strategy": media_strategy,
             "video_file": str(video_path),
             "thumbnail_file": str(thumbnail_path),
             "video_id": "DRYRUNVID01",
@@ -397,91 +190,86 @@ def run_zapier_mcp_uploader(
             "privacy_status": initial_privacy,
             "thumbnail_status": "simulated_applied" if phone_verified else "skipped_unverified_channel",
             "channel_phone_verified": phone_verified,
-            "payload_preview": upload_payload,
+            "made_for_kids": bool(yt_cfg.get("made_for_kids", False)),
+            "payload_preview": body,
             "status": "simulated_success",
         }
         write_json(log_path, log_record)
-        logger.info("[%s] Simulated Zapier MCP upload (privacy=%s) -> %s", reason.upper(), initial_privacy, log_path)
+        logger.info("[%s] Simulated YouTube Data API v3 upload (privacy=%s) -> %s", reason.upper(), initial_privacy, log_path)
         return log_record
 
-    if not token:
-        raise RuntimeError(
-            f"Missing {token_env} secret. Generate a Zapier MCP connection token at "
-            "https://mcp.zapier.com and save it as a GitHub Repository Secret. "
-            "Do NOT add Google OAuth client_secrets.json or token.json."
-        )
+    if not video_path.exists():
+        raise RuntimeError(f"Rendered video not found at {video_path}. Run video stage first.")
 
-    if not pub_video_url:
-        raise RuntimeError(
-            "Zapier YouTube 'Upload Video' requires a publicly reachable video URL (PUBLIC_VIDEO_URL). "
-            "In GitHub Actions, enable the free temporary GitHub Release media staging step "
-            "or set PUBLIC_VIDEO_URL / PUBLIC_THUMBNAIL_URL."
-        )
+    from googleapiclient.errors import HttpError
+    from googleapiclient.http import MediaFileUpload
 
-    client = ZapierMCPClient(
-        endpoint_url=endpoint_url,
-        token=token,
-        timeout=int(mcp_cfg.get("request_timeout_seconds", 90)),
-        max_retries=int(mcp_cfg.get("max_retries", 3)),
+    youtube = build_youtube_client(scopes=scopes)
+
+    logger.info(
+        "Uploading %s via direct YouTube Data API v3 resumable upload (privacyStatus='%s')...",
+        video_path,
+        initial_privacy,
     )
-    client.initialize()
-
-    logger.info("Uploading Short via Zapier MCP '%s' (%s) with privacy_status='%s'...", upload_action, upload_tool_name, initial_privacy)
-    upload_resp = client.invoke_youtube_action(
-        upload_action,
-        upload_payload,
-        is_write=True,
-        exact_tool_name=upload_tool_name,
+    media = MediaFileUpload(
+        str(video_path),
+        mimetype="video/mp4",
+        chunksize=chunk_size,
+        resumable=True,
     )
-    video_id = _extract_video_id(upload_resp)
+    insert_req = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media,
+    )
+    upload_resp = _resumable_upload(insert_req, max_retries=max_retries)
+    video_id = upload_resp.get("id")
     if not video_id:
-        raise RuntimeError(
-            f"Upload Video succeeded on Zapier MCP but no YouTube video_id could be extracted. "
-            f"Raw response: {str(upload_resp)[:500]}"
-        )
+        raise RuntimeError(f"YouTube upload completed without returning a video ID. Response: {upload_resp}")
 
     thumbnail_status = "skipped_unverified_channel"
-    thumb_response: Any = None
     if phone_verified:
-        if pub_thumb_url:
+        if thumbnail_path.exists():
             try:
-                thumb_payload = {"video_id": video_id, "thumbnail": pub_thumb_url}
-                logger.info("Applying custom thumbnail via Zapier MCP '%s' (%s) for video_id=%s...", thumb_action, thumb_tool_name, video_id)
-                thumb_response = client.invoke_youtube_action(
-                    thumb_action,
-                    thumb_payload,
-                    is_write=True,
-                    exact_tool_name=thumb_tool_name,
-                )
+                thumb_mime = _infer_thumbnail_mimetype(thumbnail_path)
+                logger.info("Applying custom thumbnail %s to video_id=%s...", thumbnail_path, video_id)
+                thumb_media = MediaFileUpload(str(thumbnail_path), mimetype=thumb_mime, resumable=False)
+                youtube.thumbnails().set(videoId=video_id, media_body=thumb_media).execute()
                 thumbnail_status = "applied"
+            except HttpError as exc:
+                logger.warning("Thumbnail upload failed (channel may need phone verification): %s", exc)
+                thumbnail_status = f"failed_http_{exc.resp.status if exc.resp else 'unknown'}"
             except Exception as exc:
-                logger.warning("Thumbnail update failed (channel may need phone verification): %s", exc)
+                logger.warning("Thumbnail upload failed: %s", exc)
                 thumbnail_status = f"failed: {exc}"
         else:
-            thumbnail_status = "skipped_missing_public_thumbnail_url"
-            logger.warning("PUBLIC_THUMBNAIL_URL not set; skipping '%s'.", thumb_action)
+            thumbnail_status = "skipped_missing_thumbnail_file"
+            logger.warning("Thumbnail file not found at %s; skipping thumbnails.set().", thumbnail_path)
     else:
         logger.info("CHANNEL_PHONE_VERIFIED=false; skipping custom thumbnail upload.")
 
     log_record = {
         "generated_at": utc_now_iso(),
         "mode": "live",
-        "transport": "zapier_mcp",
-        "endpoint_url": endpoint_url,
+        "transport": "youtube_data_api_v3",
+        "auth_mode": "oauth2_env_vars",
         "oauth_files_used": False,
-        "upload_action": upload_action,
-        "thumbnail_action": thumb_action,
-        "media_strategy": media_strategy,
+        "video_file": str(video_path),
+        "thumbnail_file": str(thumbnail_path),
         "video_id": video_id,
         "watch_url": f"https://www.youtube.com/shorts/{video_id}",
         "privacy_status": initial_privacy,
         "thumbnail_status": thumbnail_status,
         "channel_phone_verified": phone_verified,
-        "payload_preview": upload_payload,
-        "upload_response_excerpt": str(upload_resp)[:1000],
-        "thumbnail_response_excerpt": str(thumb_response)[:500] if thumb_response is not None else None,
+        "made_for_kids": bool(yt_cfg.get("made_for_kids", False)),
+        "payload_preview": body,
+        "upload_response_status": upload_resp.get("status", {}),
         "status": "uploaded_private",
     }
     write_json(log_path, log_record)
-    logger.info("Recorded upload_log.json for video_id=%s (privacy=%s).", video_id, initial_privacy)
+    logger.info("Uploaded video_id=%s (privacy=%s, thumbnail=%s) -> %s", video_id, initial_privacy, thumbnail_status, log_path)
     return log_record
+
+
+# Backward-compatible alias so existing imports keep working cleanly.
+run_zapier_mcp_uploader = run_youtube_uploader

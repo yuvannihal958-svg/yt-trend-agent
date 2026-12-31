@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       skip_upload:
-        description: 'Generate video/SEO pack but simulate Zapier MCP upload'
+        description: 'Generate video/SEO pack but simulate YouTube upload'
         required: false
         type: boolean
         default: false
@@ -28,7 +28,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: daily-ap-ts-short
@@ -41,14 +41,12 @@ jobs:
 
     env:
       YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
-      ZAPIER_MCP_TOKEN: ${{ secrets.ZAPIER_MCP_TOKEN }}
-      ZAPIER_MCP_URL: ${{ vars.ZAPIER_MCP_URL || 'https://mcp.zapier.com/api/v1/connect' }}
+      YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+      YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+      YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
       AUTO_PUBLISH_AFTER_CHECK: ${{ inputs.auto_publish_after_check || vars.AUTO_PUBLISH_AFTER_CHECK || 'false' }}
       CHANNEL_PHONE_VERIFIED: ${{ vars.CHANNEL_PHONE_VERIFIED || 'true' }}
-      PUBLIC_VIDEO_URL: ${{ vars.PUBLIC_VIDEO_URL || '' }}
-      PUBLIC_THUMBNAIL_URL: ${{ vars.PUBLIC_THUMBNAIL_URL || '' }}
       NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
-      STAGE_RELEASE_TAG: "temp-media-${{ github.run_id }}"
 
     steps:
       - name: Checkout repository
@@ -60,15 +58,15 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Ensure zero Google OAuth secret files exist in repo
+      - name: Ensure zero OAuth JSON secret files exist in repo
         run: |
           if find . -maxdepth 4 \( -name "client_secrets.json" -o -name "client_secret*.json" -o -name "token.json" \) | grep -q .; then
-            echo "::error::Direct Google OAuth files detected. Route YouTube actions through Zapier MCP only."
+            echo "::error::OAuth JSON files detected in repo. Use YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET / YOUTUBE_REFRESH_TOKEN secrets instead."
             exit 1
           fi
           echo "Verified: no client_secrets.json or token.json in repository."
 
-      - name: Install missing Python dependencies
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -107,24 +105,7 @@ jobs:
           python main.py --stage video "${FLAGS[@]}"
           python main.py --stage seo "${FLAGS[@]}"
 
-      - name: Stage rendered media via temporary GitHub Release (free, zero paid storage)
-        id: stage_media
-        if: inputs.dry_run != true && inputs.skip_upload != true && env.PUBLIC_VIDEO_URL == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$STAGE_RELEASE_TAG" \
-            runs/latest/output.mp4 \
-            runs/latest/thumbnail.png \
-            --prerelease \
-            --title "Temp Short Media $STAGE_RELEASE_TAG" \
-            --notes "Temporary media staging for Zapier MCP YouTube upload; deleted after run."
-          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${STAGE_RELEASE_TAG}"
-          echo "PUBLIC_VIDEO_URL=${BASE_URL}/output.mp4" >> "$GITHUB_ENV"
-          echo "PUBLIC_THUMBNAIL_URL=${BASE_URL}/thumbnail.png" >> "$GITHUB_ENV"
-          echo "staged=true" >> "$GITHUB_OUTPUT"
-
-      - name: Run stages 5-6 (Zapier MCP Uploader & Publish Check Gate)
+      - name: Run stages 5-6 (Direct YouTube Data API v3 Uploader & Publish Check Gate)
         shell: bash
         run: |
           FLAGS=()
@@ -136,13 +117,6 @@ jobs:
           fi
           python main.py --stage upload "${FLAGS[@]}"
           python main.py --stage gate "${FLAGS[@]}"
-
-      - name: Clean up temporary media release
-        if: always() && steps.stage_media.outputs.staged == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete "$STAGE_RELEASE_TAG" --yes --cleanup-tag || true
 
       - name: Upload pipeline artifacts
         if: always()

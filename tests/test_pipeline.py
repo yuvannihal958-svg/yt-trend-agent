@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
+import os
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -12,7 +12,11 @@ from modules.publish_gate import CONTENT_ID_WARNING
 from modules.seo_generator import run_seo_generator, validate_seo_pack
 from modules.trend_scanner import run_trend_scanner
 from modules.utils import PROJECT_ROOT, evaluate_ap_ts_relevance, load_config
-from modules.zapier_mcp_uploader import _build_token_url, _redact_token, _sanitize_mcp_token
+from modules.zapier_mcp_uploader import (
+    _build_video_body,
+    get_oauth_env_credentials,
+    run_youtube_uploader,
+)
 
 
 class TestPipelineInvariants(unittest.TestCase):
@@ -99,21 +103,49 @@ class TestPipelineInvariants(unittest.TestCase):
         self.assertLess(len(pack["tags_csv"]), 500)
 
     def test_zero_google_oauth_files_in_repo(self) -> None:
-        forbidden = [
-            "client_secrets.json",
-            "token.json",
-        ]
-        for name in forbidden:
+        for name in ("client_secrets.json", "token.json"):
             matches = list(PROJECT_ROOT.rglob(name))
-            self.assertEqual(matches, [], f"Forbidden direct OAuth file found: {matches}")
+            self.assertEqual(matches, [], f"Forbidden OAuth JSON file found: {matches}")
 
-    def test_workflow_cron_and_secret_wiring(self) -> None:
+    def test_oauth_env_credentials_and_video_body(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "YOUTUBE_CLIENT_ID": "  cid_123\n",
+                "YOUTUBE_CLIENT_SECRET": '"csec_456"',
+                "YOUTUBE_REFRESH_TOKEN": " rtok_789\r\n",
+            },
+            clear=False,
+        ):
+            cid, csec, rtok = get_oauth_env_credentials()
+            self.assertEqual(cid, "cid_123")
+            self.assertEqual(csec, "csec_456")
+            self.assertEqual(rtok, "rtok_789")
+
+        with patch.dict(
+            os.environ,
+            {"YOUTUBE_CLIENT_ID": "", "YOUTUBE_CLIENT_SECRET": "", "YOUTUBE_REFRESH_TOKEN": ""},
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                get_oauth_env_credentials()
+            self.assertIn("YOUTUBE_REFRESH_TOKEN", str(ctx.exception))
+
+        pack = run_seo_generator(self.config)
+        body = _build_video_body(pack, self.config["youtube_upload"], privacy_status="private")
+        self.assertEqual(body["status"]["privacyStatus"], "private")
+        self.assertLess(len(", ".join(body["snippet"]["tags"])), 500)
+
+        upload_res = run_youtube_uploader(self.config, dry_run=True)
+        self.assertEqual(upload_res["transport"], "youtube_data_api_v3")
+        self.assertEqual(upload_res["privacy_status"], "private")
+
+    def test_workflow_cron_secrets_and_no_zapier_or_release_staging(self) -> None:
         wf_path = PROJECT_ROOT / ".github" / "workflows" / "daily_ap_ts_short.yml"
         self.assertTrue(wf_path.exists())
         wf_text = wf_path.read_text(encoding="utf-8")
         wf = yaml.safe_load(wf_text)
 
-        # In YAML 1.1, top-level key 'on' parses as boolean True
         triggers = wf.get("on", wf.get(True, {}))
         self.assertIn("schedule", triggers)
         self.assertIn("workflow_dispatch", triggers)
@@ -121,27 +153,14 @@ class TestPipelineInvariants(unittest.TestCase):
         self.assertIn("30 9 * * *", crons)
 
         self.assertIn("secrets.YOUTUBE_API_KEY", wf_text)
-        self.assertIn("secrets.ZAPIER_MCP_TOKEN", wf_text)
-        self.assertIn("https://mcp.zapier.com/api/v1/connect", wf_text)
+        self.assertIn("secrets.YOUTUBE_CLIENT_ID", wf_text)
+        self.assertIn("secrets.YOUTUBE_CLIENT_SECRET", wf_text)
+        self.assertIn("secrets.YOUTUBE_REFRESH_TOKEN", wf_text)
         self.assertIn("AUTO_PUBLISH_AFTER_CHECK", wf_text)
+        self.assertNotIn("ZAPIER_MCP_TOKEN", wf_text)
+        self.assertNotIn("mcp.zapier.com", wf_text)
+        self.assertNotIn("gh release create", wf_text)
         self.assertIn("Content ID", CONTENT_ID_WARNING)
-
-    def test_zapier_mcp_token_sanitization_and_redaction(self) -> None:
-        tok, notes = _sanitize_mcp_token("  abc123\r\n xyz789 \t")
-        self.assertEqual(tok, "abc123xyz789")
-        self.assertIn("stripped_whitespace_or_newlines", notes)
-
-        tok2, notes2 = _sanitize_mcp_token("Bearer my_secret_token\n")
-        self.assertEqual(tok2, "my_secret_token")
-        self.assertIn("stripped_bearer_prefix", notes2)
-
-        tok3, notes3 = _sanitize_mcp_token("https://mcp.zapier.com/api/v1/connect?token=url_tok_99\n")
-        self.assertEqual(tok3, "url_tok_99")
-        self.assertIn("extracted_from_url_query", notes3)
-
-        url = _build_token_url("https://mcp.zapier.com/api/v1/connect", "tok_abc")
-        self.assertEqual(url, "https://mcp.zapier.com/api/v1/connect?token=tok_abc")
-        self.assertEqual(_redact_token("error with tok_abc here", "tok_abc"), "error with *** here")
 
 
 if __name__ == "__main__":

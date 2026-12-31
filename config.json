@@ -222,24 +222,18 @@
     "output_md": "runs/latest/seo_pack.md",
     "category_id": "25"
   },
-  "zapier_mcp": {
-    "endpoint_url": "https://mcp.zapier.com/api/v1/connect",
-    "token_env_var": "ZAPIER_MCP_TOKEN",
-    "upload_action_name": "Upload Video",
-    "upload_tool_name": "youtube_upload_video",
-    "thumbnail_action_name": "Update Video Thumbnail",
-    "thumbnail_tool_name": "youtube_update_video_thumbnail",
-    "api_get_tool_name": "youtube_make_api_get_request",
-    "api_mutate_tool_name": "youtube_make_api_mutating_request",
-    "find_video_action_name": "Find Video",
-    "update_video_action_name": "Update Video",
+  "youtube_upload": {
+    "oauth_scopes": [
+      "https://www.googleapis.com/auth/youtube.upload",
+      "https://www.googleapis.com/auth/youtube"
+    ],
     "initial_privacy_status": "private",
     "channel_phone_verified": true,
     "made_for_kids": false,
     "default_language": "en-IN",
-    "request_timeout_seconds": 90,
-    "max_retries": 3,
-    "media_upload_mode": "auto",
+    "default_audio_language": "en-IN",
+    "chunk_size_bytes": 5242880,
+    "max_retries": 5,
     "upload_log_path": "runs/latest/upload_log.json"
   },
   "publish_gate": {
