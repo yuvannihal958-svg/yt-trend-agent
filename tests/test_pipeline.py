@@ -12,6 +12,7 @@ from modules.publish_gate import CONTENT_ID_WARNING
 from modules.seo_generator import run_seo_generator, validate_seo_pack
 from modules.trend_scanner import run_trend_scanner
 from modules.utils import PROJECT_ROOT, evaluate_ap_ts_relevance, load_config
+from modules.zapier_mcp_uploader import _build_token_url, _redact_token, _sanitize_mcp_token
 
 
 class TestPipelineInvariants(unittest.TestCase):
@@ -124,6 +125,23 @@ class TestPipelineInvariants(unittest.TestCase):
         self.assertIn("https://mcp.zapier.com/api/v1/connect", wf_text)
         self.assertIn("AUTO_PUBLISH_AFTER_CHECK", wf_text)
         self.assertIn("Content ID", CONTENT_ID_WARNING)
+
+    def test_zapier_mcp_token_sanitization_and_redaction(self) -> None:
+        tok, notes = _sanitize_mcp_token("  abc123\r\n xyz789 \t")
+        self.assertEqual(tok, "abc123xyz789")
+        self.assertIn("stripped_whitespace_or_newlines", notes)
+
+        tok2, notes2 = _sanitize_mcp_token("Bearer my_secret_token\n")
+        self.assertEqual(tok2, "my_secret_token")
+        self.assertIn("stripped_bearer_prefix", notes2)
+
+        tok3, notes3 = _sanitize_mcp_token("https://mcp.zapier.com/api/v1/connect?token=url_tok_99\n")
+        self.assertEqual(tok3, "url_tok_99")
+        self.assertIn("extracted_from_url_query", notes3)
+
+        url = _build_token_url("https://mcp.zapier.com/api/v1/connect", "tok_abc")
+        self.assertEqual(url, "https://mcp.zapier.com/api/v1/connect?token=tok_abc")
+        self.assertEqual(_redact_token("error with tok_abc here", "tok_abc"), "error with *** here")
 
 
 if __name__ == "__main__":

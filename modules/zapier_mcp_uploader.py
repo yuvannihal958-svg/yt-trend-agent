@@ -13,6 +13,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from modules.utils import (
     get_logger,
@@ -28,28 +29,83 @@ logger = get_logger("zapier_mcp_uploader")
 VIDEO_ID_RE = re.compile(r"(?:youtu\.be/|v=|shorts/|\"video_id\"\s*:\s*\"|\"id\"\s*:\s*\")([A-Za-z0-9_-]{11})")
 
 
+def _sanitize_mcp_token(raw_token: str) -> tuple[str, list[str]]:
+    """Strip accidental whitespace, newlines, quotes, 'Bearer ' prefix, or URL wrapper.
+
+    Returns (cleaned_token, list_of_normalizations_applied) without ever exposing token contents.
+    """
+    notes: list[str] = []
+    tok = raw_token or ""
+    if any(ch.isspace() for ch in tok):
+        tok = re.sub(r"\s+", "", tok)
+        notes.append("stripped_whitespace_or_newlines")
+    if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+        tok = tok[1:-1]
+        notes.append("stripped_surrounding_quotes")
+    raw_stripped = raw_token.strip().strip('"').strip("'")
+    if re.match(r"^bearer(?:\s+|:)\s*", raw_stripped, flags=re.IGNORECASE):
+        stripped = re.sub(r"^bearer(?:\s+|:)\s*", "", raw_stripped, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s+", "", stripped)
+        if stripped and stripped != tok:
+            tok = stripped
+            notes.append("stripped_bearer_prefix")
+    # Handle case where a user pasted the full embed URL `https://mcp.zapier.com/api/v1/connect?token=...`
+    if tok.startswith("http://") or tok.startswith("https://"):
+        parsed = urlparse(tok)
+        qs = parse_qs(parsed.query)
+        if "token" in qs and qs["token"]:
+            tok = re.sub(r"\s+", "", qs["token"][0])
+            notes.append("extracted_from_url_query")
+    return tok, notes
+
+
+def _build_token_url(endpoint_url: str, token: str) -> str:
+    """Append `?token=<token>` safely to the MCP endpoint URL (fallback transport only)."""
+    parsed = urlparse(endpoint_url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    qs["token"] = [token]
+    return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+
+
+def _redact_token(text: str, token: str) -> str:
+    """Ensure the secret token never appears in logs or exception messages."""
+    if not text or not token:
+        return text
+    return text.replace(token, "***")
+
+
 class ZapierMCPClient:
-    """Minimal Streamable HTTP JSON-RPC 2.0 client for Zapier MCP."""
+    """Minimal Streamable HTTP JSON-RPC 2.0 client for Zapier MCP.
+
+    Official Zapier MCP docs support `Authorization: Bearer <token>` (recommended)
+    and `?token=<token>` query parameter over Streamable HTTP.
+    """
 
     def __init__(self, endpoint_url: str, token: str, timeout: int = 90, max_retries: int = 3) -> None:
         self.endpoint_url = endpoint_url.strip()
-        self.token = token.strip()
+        cleaned_token, norm_notes = _sanitize_mcp_token(token)
+        self.token = cleaned_token
+        self.token_notes = norm_notes
+        self.auth_mode = "bearer_header"  # switches to "query_param" only if fallback succeeds
         self.timeout = timeout
         self.max_retries = max_retries
         self.session_id: str | None = None
         self._req_id = 0
         self._tools_cache: list[dict[str, Any]] | None = None
+        if norm_notes:
+            logger.info("Normalized ZAPIER_MCP_TOKEN (%s); final length=%d.", ", ".join(norm_notes), len(self.token))
 
     def _next_id(self) -> int:
         self._req_id += 1
         return self._req_id
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, include_bearer: bool = True) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
+        if include_bearer:
+            headers["Authorization"] = f"Bearer {self.token}"
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
         return headers
@@ -88,19 +144,44 @@ class ZapierMCPClient:
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
+                use_bearer = self.auth_mode == "bearer_header"
+                target_url = self.endpoint_url if use_bearer else _build_token_url(self.endpoint_url, self.token)
                 resp = requests.post(
-                    self.endpoint_url,
-                    headers=self._headers(),
+                    target_url,
+                    headers=self._headers(include_bearer=use_bearer),
                     json=payload,
                     timeout=self.timeout,
                 )
+                # One-shot fallback: Zapier docs also accept `?token=<token>` in case a proxy strips Authorization
+                if resp.status_code == 401 and use_bearer and "token=" not in self.endpoint_url:
+                    logger.warning(
+                        "Zapier MCP returned 401 with Authorization: Bearer header; retrying once with ?token= query parameter..."
+                    )
+                    fallback_resp = requests.post(
+                        _build_token_url(self.endpoint_url, self.token),
+                        headers=self._headers(include_bearer=False),
+                        json=payload,
+                        timeout=self.timeout,
+                    )
+                    if fallback_resp.status_code != 401:
+                        self.auth_mode = "query_param"
+                        resp = fallback_resp
+                    else:
+                        # Preserve primary response details for diagnostics
+                        resp = fallback_resp
+
                 sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
                 if sid:
                     self.session_id = sid
                 if resp.status_code == 401:
+                    www_auth = _redact_token(resp.headers.get("WWW-Authenticate", ""), self.token)
+                    body_excerpt = _redact_token((resp.text or "")[:300].strip(), self.token)
+                    notes_str = f" normalizations={self.token_notes}" if self.token_notes else ""
                     raise RuntimeError(
-                        "Zapier MCP returned 401 Unauthorized. "
-                        "Reconnect or regenerate your ZAPIER_MCP_TOKEN at https://mcp.zapier.com."
+                        f"Zapier MCP returned 401 Unauthorized on both 'Authorization: Bearer' and '?token=' "
+                        f"(token_length={len(self.token)},{notes_str} www_authenticate='{www_auth}', body='{body_excerpt}'). "
+                        "Generate a fresh MCP connection token at https://mcp.zapier.com "
+                        "(Select your server -> Settings -> API token -> Generate token) and update GitHub Secret ZAPIER_MCP_TOKEN."
                     )
                 resp.raise_for_status()
                 if is_notification or resp.status_code == 202:
@@ -267,7 +348,7 @@ def run_zapier_mcp_uploader(
         "endpoint_url", "https://mcp.zapier.com/api/v1/connect"
     )
     token_env = mcp_cfg.get("token_env_var", "ZAPIER_MCP_TOKEN")
-    token = os.getenv(token_env, "").strip()
+    token, _ = _sanitize_mcp_token(os.getenv(token_env, ""))
     upload_action = mcp_cfg.get("upload_action_name", "Upload Video")
     upload_tool_name = mcp_cfg.get("upload_tool_name", "youtube_upload_video")
     thumb_action = mcp_cfg.get("thumbnail_action_name", "Update Video Thumbnail")
