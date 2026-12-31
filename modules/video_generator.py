@@ -1,0 +1,681 @@
+"""Stage 3: Headless 9:16 Video & Thumbnail Renderer (Playwright/Chromium + edge-tts + ffmpeg)."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import math
+import shutil
+import struct
+import subprocess
+import wave
+from pathlib import Path
+from typing import Any
+
+from modules.utils import (
+    ensure_dir,
+    get_logger,
+    read_json,
+    resolve_path,
+    utc_now_iso,
+    write_json,
+)
+
+logger = get_logger("video_generator")
+
+
+def _find_binary(name: str) -> str:
+    """Locate required CLI binary or raise an actionable error."""
+    found = shutil.which(name)
+    if not found:
+        raise RuntimeError(
+            f"Required binary '{name}' not found on PATH. "
+            "Install ffmpeg (e.g. `apt-get install -y ffmpeg` on Ubuntu or `winget install Gyan.FFmpeg` on Windows)."
+        )
+    return found
+
+
+def _build_scene_html(scene: dict[str, Any], total_scenes: int, topic_title: str, width: int, height: int) -> str:
+    """Build crisp 1080x1920 kinetic explainer frame with safe zones and Telugu font stack."""
+    idx = int(scene["index"])
+    pct = round((idx / max(total_scenes, 1)) * 100, 1)
+    accent = html.escape(scene.get("accent", "#00D4FF"))
+    badge = html.escape(scene.get("badge", "AP & TS EXPLAINER"))
+    role = html.escape(scene.get("role", "INSIGHT"))
+    headline = html.escape(scene.get("headline", ""))
+    caption = html.escape(scene.get("caption", ""))
+    stat_label = html.escape(scene.get("stat_label", "UPDATE"))
+    stat_value = html.escape(scene.get("stat_value", "LIVE"))
+    safe_topic = html.escape(topic_title[:84])
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: {width}px;
+    height: {height}px;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 20% 15%, {accent}33 0%, transparent 45%),
+      radial-gradient(circle at 85% 75%, #0ea5e92b 0%, transparent 50%),
+      linear-gradient(165deg, #050816 0%, #0b1224 48%, #070b18 100%);
+    color: #f8fafc;
+    font-family: 'Noto Sans Telugu', 'Nirmala UI', 'Gautami', 'Inter', 'Segoe UI', Arial, sans-serif;
+    position: relative;
+  }}
+  .grid {{
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px);
+    background-size: 64px 64px;
+    mask-image: linear-gradient(to bottom, rgba(0,0,0,0.6), rgba(0,0,0,0.1));
+  }}
+  .container {{
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    height: 100%;
+    /* Strict Shorts safe zones: top 140, right 140, bottom 360, left 72 */
+    padding: 150px 140px 380px 72px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }}
+  .top-bar {{
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }}
+  .progress-track {{
+    width: 100%;
+    height: 10px;
+    background: rgba(255,255,255,0.12);
+    border-radius: 999px;
+    overflow: hidden;
+  }}
+  .progress-fill {{
+    width: {pct}%;
+    height: 100%;
+    background: linear-gradient(90deg, {accent}, #ffffff);
+    border-radius: 999px;
+  }}
+  .badge-row {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }}
+  .badge {{
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    background: {accent}22;
+    border: 2px solid {accent};
+    color: {accent};
+    padding: 14px 26px;
+    border-radius: 999px;
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }}
+  .dot {{
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: {accent};
+    box-shadow: 0 0 18px {accent};
+  }}
+  .step-chip {{
+    font-size: 28px;
+    font-weight: 700;
+    color: #94a3b8;
+    letter-spacing: 0.06em;
+  }}
+  .hero {{
+    display: flex;
+    flex-direction: column;
+    gap: 34px;
+    margin: auto 0;
+  }}
+  .role-label {{
+    font-size: 30px;
+    font-weight: 800;
+    color: {accent};
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }}
+  .headline {{
+    font-size: 86px;
+    line-height: 1.08;
+    font-weight: 900;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+    text-shadow: 0 10px 40px rgba(0,0,0,0.45);
+    word-wrap: break-word;
+  }}
+  .stat-card {{
+    background: rgba(15, 23, 42, 0.78);
+    border: 2px solid {accent}88;
+    border-left: 12px solid {accent};
+    border-radius: 30px;
+    padding: 36px 42px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }}
+  .stat-label {{
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #94a3b8;
+    text-transform: uppercase;
+  }}
+  .stat-value {{
+    font-size: 64px;
+    font-weight: 900;
+    color: #ffffff;
+    letter-spacing: -0.01em;
+  }}
+  .caption-zone {{
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }}
+  .caption-pill {{
+    background: rgba(2, 6, 23, 0.88);
+    border: 2px solid rgba(255,255,255,0.2);
+    border-radius: 26px;
+    padding: 28px 36px;
+    font-size: 46px;
+    font-weight: 800;
+    line-height: 1.24;
+    color: #ffd166;
+    text-align: center;
+    box-shadow: 0 16px 40px rgba(0,0,0,0.5);
+  }}
+  .topic-footer {{
+    font-size: 25px;
+    font-weight: 600;
+    color: #cbd5e1;
+    opacity: 0.85;
+    line-height: 1.3;
+    border-top: 1px solid rgba(255,255,255,0.12);
+    padding-top: 18px;
+  }}
+</style>
+</head>
+<body>
+  <div class="grid"></div>
+  <div class="container">
+    <div class="top-bar">
+      <div class="progress-track"><div class="progress-fill"></div></div>
+      <div class="badge-row">
+        <div class="badge"><span class="dot"></span>{badge}</div>
+        <div class="step-chip">{idx:02d} / {total_scenes:02d}</div>
+      </div>
+    </div>
+    <div class="hero">
+      <div class="role-label">{role}</div>
+      <div class="headline">{headline}</div>
+      <div class="stat-card">
+        <div class="stat-label">{stat_label}</div>
+        <div class="stat-value">{stat_value}</div>
+      </div>
+    </div>
+    <div class="caption-zone">
+      <div class="caption-pill">{caption}</div>
+      <div class="topic-footer">{safe_topic}</div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+def _build_thumbnail_html(plan: dict[str, Any], width: int, height: int) -> str:
+    """Build bold 1280x720 high-contrast thumbnail HTML for YouTube."""
+    trend = plan.get("selected_trend", {})
+    badge = html.escape(plan.get("badge", "AP & TS EXPLAINER"))
+    raw_title = (trend.get("title") or "AP & TS Update").split("|")[0].strip()
+    words = raw_title.split()[:6]
+    dangling = {"new", "the", "a", "an", "and", "or", "for", "of", "in", "on", "to", "with", "at", "by", "from"}
+    # Keep concise noun phrase (3-6 words) without stopping on a dangling modifier
+    picked = words[:5] if len(words) > 5 else words
+    if len(words) > 5 and picked[-1].lower() in dangling:
+        picked = words[:6]
+    while len(picked) > 3 and picked[-1].lower() in dangling:
+        picked.pop()
+    short_hook = html.escape(" ".join(picked).upper())
+    sub_hook = html.escape("EXPLAINED IN 45 SEC")
+    vph = int(round(trend.get("views_per_hour", 0)))
+    metric = f"{vph:,} VIEWS/HR" if vph > 0 else "BREAKING UPDATE"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: {width}px;
+    height: {height}px;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 82% 28%, #ff4d4d55 0%, transparent 45%),
+      radial-gradient(circle at 18% 85%, #00d4ff44 0%, transparent 48%),
+      linear-gradient(135deg, #040712 0%, #0f172a 55%, #0b1120 100%);
+    color: #fff;
+    font-family: 'Noto Sans Telugu', 'Nirmala UI', 'Inter', 'Segoe UI', Arial, sans-serif;
+    padding: 58px 66px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+  }}
+  .stripe {{
+    position: absolute;
+    right: -80px;
+    top: 0;
+    bottom: 0;
+    width: 300px;
+    background: linear-gradient(180deg, #ff4d4d, #f59e0b);
+    transform: skewX(-12deg);
+    opacity: 0.92;
+  }}
+  .badge {{
+    position: relative;
+    z-index: 2;
+    align-self: flex-start;
+    background: #ffd166;
+    color: #020617;
+    font-size: 28px;
+    font-weight: 900;
+    padding: 12px 26px;
+    border-radius: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }}
+  .title-wrap {{
+    position: relative;
+    z-index: 2;
+    max-width: 900px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }}
+  .main-title {{
+    font-size: 86px;
+    line-height: 1.02;
+    font-weight: 900;
+    text-shadow: 0 10px 34px rgba(0,0,0,0.65);
+  }}
+  .sub-title {{
+    font-size: 40px;
+    font-weight: 900;
+    color: #38bdf8;
+    letter-spacing: 0.06em;
+  }}
+  .footer {{
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    font-size: 26px;
+    font-weight: 800;
+    color: #e2e8f0;
+  }}
+  .pill {{
+    background: rgba(255,255,255,0.14);
+    border: 2px solid rgba(255,255,255,0.35);
+    padding: 10px 22px;
+    border-radius: 999px;
+  }}
+</style>
+</head>
+<body>
+  <div class="stripe"></div>
+  <div class="badge">{badge}</div>
+  <div class="title-wrap">
+    <div class="main-title">{short_hook}</div>
+    <div class="sub-title">{sub_hook}</div>
+  </div>
+  <div class="footer">
+    <div class="pill">{html.escape(metric)}</div>
+    <div class="pill">DAILY 3 PM IST</div>
+  </div>
+</body>
+</html>"""
+
+
+def _synthesize_fallback_wav(output_wav: Path, duration_seconds: float, sample_rate: int = 24000) -> Path:
+    """Create a clean, soft ambient chord WAV locally when offline TTS is unavailable."""
+    ensure_dir(output_wav.parent)
+    total_frames = max(int(duration_seconds * sample_rate), sample_rate)
+    freqs = (220.0, 277.18, 329.63)  # Soft A-major ambient bed
+    amplitude = 0.045
+    with wave.open(str(output_wav), "w") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        frames = bytearray()
+        for i in range(total_frames):
+            t = i / sample_rate
+            env = 0.65 + 0.35 * math.sin(2.0 * math.pi * 0.25 * t)
+            fade_in = min(t / 0.4, 1.0)
+            fade_out = min((duration_seconds - t) / 0.6, 1.0)
+            sample = sum(math.sin(2.0 * math.pi * f * t) for f in freqs) / len(freqs)
+            val = int(max(-1.0, min(1.0, sample * amplitude * env * max(fade_in, 0.0) * max(fade_out, 0.0))) * 32767)
+            frames += struct.pack("<h", val)
+        wf.writeframes(bytes(frames))
+    return output_wav
+
+
+async def _generate_edge_tts_async(text: str, voice: str, rate: str, out_mp3: Path) -> None:
+    import edge_tts
+
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    await communicate.save(str(out_mp3))
+
+
+def _generate_audio(
+    narration_text: str,
+    target_duration: float,
+    audio_dir: Path,
+    vg_cfg: dict[str, Any],
+    dry_run: bool,
+) -> tuple[Path, str]:
+    """Generate free voiceover with edge-tts, falling back to local WAV if offline/dry-run."""
+    ensure_dir(audio_dir)
+    if vg_cfg.get("enable_tts", True) and not dry_run:
+        try:
+            voice = vg_cfg.get("tts_voice_en_in", "en-IN-PrabhatNeural")
+            rate = vg_cfg.get("tts_rate", "+12%")
+            out_mp3 = audio_dir / "voiceover.mp3"
+            asyncio.run(_generate_edge_tts_async(narration_text, voice, rate, out_mp3))
+            if out_mp3.exists() and out_mp3.stat().st_size > 1000:
+                logger.info("Generated edge-tts voiceover (%s): %s", voice, out_mp3)
+                return out_mp3, f"edge-tts:{voice}"
+        except Exception as exc:
+            logger.warning("edge-tts voiceover failed (%s); falling back to local ambient WAV.", exc)
+
+    out_wav = audio_dir / "ambient_bed.wav"
+    _synthesize_fallback_wav(out_wav, target_duration)
+    mode_label = "local_synth_wav_dry_run" if dry_run else "local_synth_wav_fallback"
+    logger.info("Generated audio bed (%s): %s", mode_label, out_wav)
+    return out_wav, mode_label
+
+
+def _probe_media_duration(ffprobe_bin: str, media_path: Path) -> float:
+    """Return media duration in seconds using ffprobe."""
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(media_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return float(proc.stdout.strip())
+
+
+def _probe_video_stream(ffprobe_bin: str, video_path: Path) -> dict[str, Any]:
+    """Validate rendered video stream codec, dimensions, pixel format, and duration."""
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,pix_fmt,width,height,r_frame_rate",
+        "-show_entries",
+        "format=duration,size",
+        "-of",
+        "json",
+        str(video_path),
+    ]
+    import json
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout)
+
+
+def _render_frames_with_playwright(
+    scenes: list[dict[str, Any]],
+    topic_title: str,
+    plan: dict[str, Any],
+    frames_dir: Path,
+    thumbnail_path: Path,
+    vg_cfg: dict[str, Any],
+) -> list[Path]:
+    """Render 1080x1920 scene PNGs and 1280x720 thumbnail using headless Chromium."""
+    from playwright.sync_api import sync_playwright
+
+    width = int(vg_cfg.get("width", 1080))
+    height = int(vg_cfg.get("height", 1920))
+    t_width = int(vg_cfg.get("thumbnail_width", 1280))
+    t_height = int(vg_cfg.get("thumbnail_height", 720))
+
+    ensure_dir(frames_dir)
+    frame_paths: list[Path] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            # Render 9:16 vertical storyboard frames
+            page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+            for scene in scenes:
+                html_doc = _build_scene_html(scene, len(scenes), topic_title, width, height)
+                page.set_content(html_doc, wait_until="load")
+                out_png = frames_dir / f"scene_{int(scene['index']):02d}.png"
+                page.screenshot(path=str(out_png), type="png")
+                frame_paths.append(out_png)
+            page.close()
+
+            # Render 16:9 YouTube custom thumbnail (1280x720)
+            thumb_page = browser.new_page(viewport={"width": t_width, "height": t_height}, device_scale_factor=1)
+            thumb_html = _build_thumbnail_html(plan, t_width, t_height)
+            thumb_page.set_content(thumb_html, wait_until="load")
+            ensure_dir(thumbnail_path.parent)
+            thumb_page.screenshot(path=str(thumbnail_path), type="png")
+            thumb_page.close()
+        finally:
+            browser.close()
+
+    # Ensure thumbnail obeys YouTube 2 MB limit
+    max_bytes = int(vg_cfg.get("thumbnail_max_bytes", 2097152))
+    if thumbnail_path.stat().st_size > max_bytes:
+        from PIL import Image
+
+        with Image.open(thumbnail_path) as img:
+            img.convert("RGB").quantize(colors=256).save(thumbnail_path, format="PNG", optimize=True)
+
+    logger.info("Rendered %d Chromium scene frames and thumbnail %s.", len(frame_paths), thumbnail_path)
+    return frame_paths
+
+
+def _assemble_video_ffmpeg(
+    ffmpeg_bin: str,
+    frame_paths: list[Path],
+    audio_path: Path,
+    scene_duration: float,
+    output_video: Path,
+    vg_cfg: dict[str, Any],
+) -> None:
+    """Assemble scene PNGs + audio into 1080x1920 H.264 yuv420p MP4 via ffmpeg."""
+    ensure_dir(output_video.parent)
+    width = int(vg_cfg.get("width", 1080))
+    height = int(vg_cfg.get("height", 1920))
+    fps = int(vg_cfg.get("fps", 30))
+    crf = str(vg_cfg.get("crf", 21))
+    preset = str(vg_cfg.get("preset", "veryfast"))
+    codec = str(vg_cfg.get("codec", "libx264"))
+    pix_fmt = str(vg_cfg.get("pixel_format", "yuv420p"))
+    audio_codec = str(vg_cfg.get("audio_codec", "aac"))
+    audio_bitrate = str(vg_cfg.get("audio_bitrate", "128k"))
+
+    concat_file = output_video.parent / "frames" / "concat_list.txt"
+    lines: list[str] = []
+    for fp in frame_paths:
+        safe_fp = fp.resolve().as_posix().replace("'", "'\\''")
+        lines.append(f"file '{safe_fp}'")
+        lines.append(f"duration {scene_duration:.3f}")
+    # Repeat final frame per ffmpeg concat demuxer specification
+    last_fp = frame_paths[-1].resolve().as_posix().replace("'", "'\\''")
+    lines.append(f"file '{last_fp}'")
+    concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Subtle dynamic scaling/padding guarantees exact 1080x1920 even dimensions + yuv420p
+    vf = f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format={pix_fmt}"
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_file),
+        "-i",
+        str(audio_path),
+        "-vf",
+        vf,
+        "-r",
+        str(fps),
+        "-c:v",
+        codec,
+        "-preset",
+        preset,
+        "-crf",
+        crf,
+        "-pix_fmt",
+        pix_fmt,
+        "-c:a",
+        audio_codec,
+        "-b:a",
+        audio_bitrate,
+        "-movflags",
+        "+faststart",
+        "-shortest",
+        str(output_video),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}): {proc.stderr[-1000:]}")
+    logger.info("Assembled H.264 yuv420p Short: %s", output_video)
+
+
+def run_video_generator(
+    config: dict[str, Any],
+    dry_run: bool = False,
+    scene_plan_path: Path | None = None,
+) -> dict[str, Any]:
+    """Execute Stage 3: render output.mp4 (1080x1920 H.264 yuv420p) and thumbnail.png."""
+    runs_dir = resolve_path(config.get("project", {}).get("runs_dir", "runs/latest"))
+    vg_cfg = config.get("video_generator", {})
+    plan_file = scene_plan_path or (runs_dir / "scene_plan.json")
+    output_video = resolve_path(vg_cfg.get("output_video", "runs/latest/output.mp4"))
+    output_thumbnail = resolve_path(vg_cfg.get("output_thumbnail", "runs/latest/thumbnail.png"))
+    frames_dir = runs_dir / "frames"
+    audio_dir = runs_dir / "audio"
+
+    ffmpeg_bin = _find_binary("ffmpeg")
+    ffprobe_bin = _find_binary("ffprobe")
+
+    plan = read_json(plan_file)
+    scenes = plan.get("scenes", [])
+    if not scenes:
+        raise RuntimeError(f"No scenes found in {plan_file}. Run skill_builder first.")
+    topic_title = plan.get("selected_trend", {}).get("title", "AP & TS Update")
+
+    base_cut = float(plan.get("cut_seconds", vg_cfg.get("scene_duration_seconds", 2.4)))
+    narration = " ".join(s.get("narration", "") for s in scenes).strip()
+    target_duration = len(scenes) * base_cut
+
+    audio_path, audio_source = _generate_audio(
+        narration_text=narration,
+        target_duration=target_duration,
+        audio_dir=audio_dir,
+        vg_cfg=vg_cfg,
+        dry_run=dry_run,
+    )
+
+    try:
+        audio_duration = _probe_media_duration(ffprobe_bin, audio_path)
+    except Exception:
+        audio_duration = target_duration
+
+    # Keep cut pacing tight (2.0-2.5s+) while matching full narration duration
+    scene_duration = max(base_cut, audio_duration / max(len(scenes), 1))
+
+    frame_paths = _render_frames_with_playwright(
+        scenes=scenes,
+        topic_title=topic_title,
+        plan=plan,
+        frames_dir=frames_dir,
+        thumbnail_path=output_thumbnail,
+        vg_cfg=vg_cfg,
+    )
+
+    _assemble_video_ffmpeg(
+        ffmpeg_bin=ffmpeg_bin,
+        frame_paths=frame_paths,
+        audio_path=audio_path,
+        scene_duration=scene_duration,
+        output_video=output_video,
+        vg_cfg=vg_cfg,
+    )
+
+    probe = _probe_video_stream(ffprobe_bin, output_video)
+    stream = (probe.get("streams") or [{}])[0]
+    fmt = probe.get("format") or {}
+
+    manifest = {
+        "generated_at": utc_now_iso(),
+        "mode": "dry_run" if dry_run else "live",
+        "output_video": str(output_video),
+        "output_thumbnail": str(output_thumbnail),
+        "audio_source": audio_source,
+        "scene_count": len(scenes),
+        "scene_duration_seconds": round(scene_duration, 3),
+        "video_codec": stream.get("codec_name"),
+        "pixel_format": stream.get("pix_fmt"),
+        "width": stream.get("width"),
+        "height": stream.get("height"),
+        "duration_seconds": round(float(fmt.get("duration", 0.0)), 3),
+        "video_size_bytes": int(fmt.get("size", output_video.stat().st_size)),
+        "thumbnail_size_bytes": int(output_thumbnail.stat().st_size),
+    }
+
+    manifest_path = runs_dir / "render_manifest.json"
+    write_json(manifest_path, manifest)
+
+    # Hard verification of requested encoding spec
+    if manifest["width"] != 1080 or manifest["height"] != 1920:
+        raise RuntimeError(f"Expected 1080x1920 video, got {manifest['width']}x{manifest['height']}")
+    if manifest["video_codec"] != "h264" or manifest["pixel_format"] != "yuv420p":
+        raise RuntimeError(
+            f"Expected H.264/yuv420p, got {manifest['video_codec']}/{manifest['pixel_format']}"
+        )
+
+    logger.info(
+        "Validated Short: %dx%d %s/%s, %.2fs, %.2f MB | Thumb: %d bytes",
+        manifest["width"],
+        manifest["height"],
+        manifest["video_codec"],
+        manifest["pixel_format"],
+        manifest["duration_seconds"],
+        manifest["video_size_bytes"] / (1024 * 1024),
+        manifest["thumbnail_size_bytes"],
+    )
+    return manifest

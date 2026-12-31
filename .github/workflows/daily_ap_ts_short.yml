@@ -1,0 +1,164 @@
+name: Daily AP & TS YouTube Short (3:00 PM IST)
+
+on:
+  schedule:
+    # 09:30 UTC = 15:00 IST (3:00 PM India Standard Time), daily — zero laptop required
+    - cron: '30 9 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run offline dry-run validation (no live API calls or uploads)'
+        required: false
+        type: boolean
+        default: false
+      skip_upload:
+        description: 'Generate video/SEO pack but simulate Zapier MCP upload'
+        required: false
+        type: boolean
+        default: false
+      auto_publish_after_check:
+        description: 'Switch privacyStatus to public after processing check passes'
+        required: false
+        type: boolean
+        default: false
+      topic_override:
+        description: 'Optional custom headline override'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-ap-ts-short
+  cancel-in-progress: false
+
+jobs:
+  build_and_publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    env:
+      YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+      ZAPIER_MCP_TOKEN: ${{ secrets.ZAPIER_MCP_TOKEN }}
+      ZAPIER_MCP_URL: ${{ vars.ZAPIER_MCP_URL || 'https://mcp.zapier.com/api/v1/connect' }}
+      AUTO_PUBLISH_AFTER_CHECK: ${{ inputs.auto_publish_after_check || vars.AUTO_PUBLISH_AFTER_CHECK || 'false' }}
+      CHANNEL_PHONE_VERIFIED: ${{ vars.CHANNEL_PHONE_VERIFIED || 'true' }}
+      PUBLIC_VIDEO_URL: ${{ vars.PUBLIC_VIDEO_URL || '' }}
+      PUBLIC_THUMBNAIL_URL: ${{ vars.PUBLIC_THUMBNAIL_URL || '' }}
+      NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+      STAGE_RELEASE_TAG: "temp-media-${{ github.run_id }}"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Ensure zero Google OAuth secret files exist in repo
+        run: |
+          if find . -maxdepth 4 \( -name "client_secrets.json" -o -name "client_secret*.json" -o -name "token.json" \) | grep -q .; then
+            echo "::error::Direct Google OAuth files detected. Route YouTube actions through Zapier MCP only."
+            exit 1
+          fi
+          echo "Verified: no client_secrets.json or token.json in repository."
+
+      - name: Install missing Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Ensure ffmpeg and Telugu fonts are installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y ffmpeg
+          else
+            echo "ffmpeg already installed: $(ffmpeg -version | head -n 1)"
+          fi
+          if ! fc-list :lang=te | grep -qi "telugu"; then
+            sudo apt-get update -y
+            sudo apt-get install -y fonts-noto-core fonts-lohit-telu
+          else
+            echo "Telugu fonts already available."
+          fi
+
+      - name: Install Playwright Chromium browser
+        run: |
+          python -m playwright install --with-deps chromium
+
+      - name: Run stages 1-4 (Trends, Skill, Video & Thumbnail, SEO Pack)
+        shell: bash
+        run: |
+          FLAGS=()
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            FLAGS+=(--dry-run)
+          fi
+          if [ -n "${{ inputs.topic_override }}" ]; then
+            FLAGS+=(--topic-override "${{ inputs.topic_override }}")
+          fi
+          python main.py --stage trends "${FLAGS[@]}"
+          python main.py --stage skill "${FLAGS[@]}"
+          python main.py --stage video "${FLAGS[@]}"
+          python main.py --stage seo "${FLAGS[@]}"
+
+      - name: Stage rendered media via temporary GitHub Release (free, zero paid storage)
+        id: stage_media
+        if: inputs.dry_run != true && inputs.skip_upload != true && env.PUBLIC_VIDEO_URL == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$STAGE_RELEASE_TAG" \
+            runs/latest/output.mp4 \
+            runs/latest/thumbnail.png \
+            --prerelease \
+            --title "Temp Short Media $STAGE_RELEASE_TAG" \
+            --notes "Temporary media staging for Zapier MCP YouTube upload; deleted after run."
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${STAGE_RELEASE_TAG}"
+          echo "PUBLIC_VIDEO_URL=${BASE_URL}/output.mp4" >> "$GITHUB_ENV"
+          echo "PUBLIC_THUMBNAIL_URL=${BASE_URL}/thumbnail.png" >> "$GITHUB_ENV"
+          echo "staged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run stages 5-6 (Zapier MCP Uploader & Publish Check Gate)
+        shell: bash
+        run: |
+          FLAGS=()
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            FLAGS+=(--dry-run)
+          fi
+          if [ "${{ inputs.skip_upload }}" = "true" ]; then
+            FLAGS+=(--skip-upload)
+          fi
+          python main.py --stage upload "${FLAGS[@]}"
+          python main.py --stage gate "${FLAGS[@]}"
+
+      - name: Clean up temporary media release
+        if: always() && steps.stage_media.outputs.staged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$STAGE_RELEASE_TAG" --yes --cleanup-tag || true
+
+      - name: Upload pipeline artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ap-ts-short-${{ github.run_id }}
+          path: |
+            runs/latest/trends.json
+            runs/latest/scene_plan.json
+            runs/latest/render_manifest.json
+            runs/latest/output.mp4
+            runs/latest/thumbnail.png
+            runs/latest/seo_pack.json
+            runs/latest/seo_pack.md
+            runs/latest/upload_log.json
+            runs/latest/publish_gate_report.json
+            skills/active_trend_skill.md
+          retention-days: 14
+          if-no-files-found: warn
