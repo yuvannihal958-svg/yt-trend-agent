@@ -184,10 +184,44 @@
       "ap_ts_relevance_bonus": 0.10
     }
   },
+  "duration_policy": {
+    "min_seconds": 60,
+    "max_seconds": 178,
+    "default_archetype": "ap_ts_explainer",
+    "min_beats": 6,
+    "max_beats": 15,
+    "max_audio_tempo": 1.35,
+    "archetypes": {
+      "engineering_build": {
+        "target_seconds": 135,
+        "min_seconds": 100,
+        "max_seconds": 170,
+        "target_beats": 12
+      },
+      "science_contrast": {
+        "target_seconds": 96,
+        "min_seconds": 75,
+        "max_seconds": 130,
+        "target_beats": 9
+      },
+      "fable_twist": {
+        "target_seconds": 74,
+        "min_seconds": 60,
+        "max_seconds": 100,
+        "target_beats": 7
+      },
+      "ap_ts_explainer": {
+        "target_seconds": 84,
+        "min_seconds": 60,
+        "max_seconds": 120,
+        "target_beats": 8
+      }
+    }
+  },
   "skill_builder": {
     "output_path": "skills/active_trend_skill.md",
     "aspect_ratio": "9:16",
-    "target_duration_seconds": 42,
+    "target_duration_seconds": 84,
     "min_cut_seconds": 2.0,
     "max_cut_seconds": 2.5,
     "language_style": "Native Telugu Unicode script (తెలుగు లిపి) narration only — never Tenglish"

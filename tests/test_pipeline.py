@@ -14,7 +14,11 @@ import yaml
 
 from modules.publish_gate import CONTENT_ID_WARNING
 from modules.seo_generator import run_seo_generator, validate_seo_pack
-from modules.skill_builder import build_scene_plan
+from modules.skill_builder import (
+    build_scene_plan,
+    classify_topic_archetype,
+    resolve_duration_target,
+)
 from modules.trend_scanner import run_trend_scanner
 from modules.utils import PROJECT_ROOT, evaluate_ap_ts_relevance, load_config
 from modules.video_generator import (
@@ -23,6 +27,7 @@ from modules.video_generator import (
     _generate_audio,
     _parse_pcm_sample_rate,
     _write_pcm_to_wav,
+    compute_synced_timeline,
     ensure_telugu_script_narration,
     validate_telugu_script,
 )
@@ -285,8 +290,9 @@ class TestPipelineInvariants(unittest.TestCase):
             "composite_score": 88.5,
             "ap_ts_filter": {"matched_strong_geo": ["hyderabad", "telangana", "hitec city"]},
         }
-        scenes = build_scene_plan(trend, cut_seconds=2.4)
-        self.assertEqual(len(scenes), 8)
+        scenes = build_scene_plan(trend, cut_seconds=2.4, config=self.config)
+        self.assertGreaterEqual(len(scenes), 6)
+        self.assertLessEqual(len(scenes), 15)
         for s in scenes:
             ok, reason = validate_telugu_script(s["narration"])
             self.assertTrue(ok, f"Scene {s['index']} narration failed Telugu-only check: {reason} | {s['narration']}")
@@ -306,6 +312,79 @@ class TestPipelineInvariants(unittest.TestCase):
             ensure_telugu_script_narration(pure_telugu, vg_cfg=vg_cfg, dry_run=True),
             pure_telugu,
         )
+
+    def test_dynamic_duration_policy_archetypes_and_sync(self) -> None:
+        policy = self.config["duration_policy"]
+        self.assertEqual(policy["min_seconds"], 60)
+        self.assertEqual(policy["max_seconds"], 178)
+        self.assertLess(policy["max_seconds"], 180)
+        for arch in ("engineering_build", "science_contrast", "fable_twist", "ap_ts_explainer"):
+            self.assertIn(arch, policy["archetypes"])
+            target = resolve_duration_target(arch, self.config)
+            self.assertGreaterEqual(target["target_seconds"], 60)
+            self.assertLessEqual(target["target_seconds"], 178)
+            self.assertGreaterEqual(target["target_beats"], 6)
+            self.assertLessEqual(target["target_beats"], 15)
+
+        # Archetype classification
+        self.assertEqual(
+            classify_topic_archetype({"title": "Hyderabad Metro Phase 2 Tunnel & Bridge Engineering"}),
+            "engineering_build",
+        )
+        self.assertEqual(
+            classify_topic_archetype({"title": "Solar vs Battery Storage Science Comparison"}),
+            "science_contrast",
+        )
+        self.assertEqual(
+            classify_topic_archetype({"title": "Ancient Temple Secret Story With a Twist"}),
+            "fable_twist",
+        )
+        self.assertEqual(
+            classify_topic_archetype({"title": "Andhra Pradesh Cabinet Update Today"}),
+            "ap_ts_explainer",
+        )
+
+        # Verify dynamic beat counts + visual cues + pure Telugu narration for every archetype
+        for arch, expected_beats in [
+            ("engineering_build", 12),
+            ("science_contrast", 9),
+            ("fable_twist", 7),
+            ("ap_ts_explainer", 8),
+        ]:
+            scenes = build_scene_plan(
+                {
+                    "title": "Hyderabad Metro Phase 2 Update",
+                    "archetype": arch,
+                    "ap_ts_filter": {"matched_strong_geo": ["hyderabad", "telangana"]},
+                },
+                config=self.config,
+            )
+            self.assertEqual(len(scenes), expected_beats)
+            self.assertEqual(scenes[0]["role"], "HOOK")
+            self.assertEqual(scenes[-1]["role"], "CTA")
+            for s in scenes:
+                for cue in ("camera_move", "cutaway_layer", "hazard_highlight", "payoff"):
+                    self.assertTrue(s.get(cue), f"Missing visual cue '{cue}' in {arch} beat {s['index']}")
+                ok, reason = validate_telugu_script(s["narration"])
+                self.assertTrue(ok, f"{arch} beat {s['index']} narration invalid: {reason}")
+
+        # Audio-synced timeline clamping tests
+        short_tl = compute_synced_timeline(audio_duration=42.0, num_scenes=8, duration_policy=policy)
+        self.assertEqual(short_tl["final_duration_seconds"], 60.0)
+        self.assertTrue(short_tl["pad_audio"])
+        self.assertAlmostEqual(sum(short_tl["beat_durations"]), 60.0, places=2)
+
+        mid_tl = compute_synced_timeline(audio_duration=112.5, num_scenes=10, duration_policy=policy)
+        self.assertEqual(mid_tl["final_duration_seconds"], 112.5)
+        self.assertEqual(mid_tl["pacing_mode"], "exact_audio_sync")
+        self.assertEqual(mid_tl["audio_tempo_factor"], 1.0)
+        self.assertAlmostEqual(sum(mid_tl["beat_durations"]), 112.5, places=2)
+
+        long_tl = compute_synced_timeline(audio_duration=210.0, num_scenes=12, duration_policy=policy)
+        self.assertEqual(long_tl["final_duration_seconds"], 178.0)
+        self.assertGreater(long_tl["audio_tempo_factor"], 1.0)
+        self.assertLessEqual(long_tl["audio_tempo_factor"], 1.35)
+        self.assertAlmostEqual(sum(long_tl["beat_durations"]), 178.0, places=2)
 
 
 if __name__ == "__main__":

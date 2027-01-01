@@ -50,6 +50,15 @@ def _build_scene_html(scene: dict[str, Any], total_scenes: int, topic_title: str
     stat_label = html.escape(scene.get("stat_label", "UPDATE"))
     stat_value = html.escape(scene.get("stat_value", "LIVE"))
     safe_topic = html.escape(topic_title[:84])
+    cam_cue = html.escape(str(scene.get("camera_move", "push_in")).replace("_", " ").upper())
+    cutaway_cue = html.escape(str(scene.get("cutaway_layer", "full_hero")).replace("_", " ").upper())
+    hazard = str(scene.get("hazard_highlight", "none"))
+    hazard_html = (
+        f'<span style="color:#fb923c;border-color:#fb923c66;">&#9888; {html.escape(hazard.replace("_", " ").upper())}</span>'
+        if hazard and hazard.lower() != "none"
+        else ""
+    )
+    cue_strip = f'<div style="display:flex;flex-wrap:wrap;gap:12px;font-size:21px;font-weight:700;letter-spacing:0.06em;color:#cbd5e1;"><span style="background:rgba(15,23,42,0.72);border:1px solid rgba(255,255,255,0.18);padding:8px 16px;border-radius:999px;">CAM: {cam_cue}</span><span style="background:rgba(15,23,42,0.72);border:1px solid rgba(255,255,255,0.18);padding:8px 16px;border-radius:999px;">LAYER: {cutaway_cue}</span>{hazard_html}</div>'
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -233,6 +242,7 @@ def _build_scene_html(scene: dict[str, Any], total_scenes: int, topic_title: str
       </div>
     </div>
     <div class="caption-zone">
+      {cue_strip}
       <div class="caption-pill">{caption}</div>
       <div class="topic-footer">{safe_topic}</div>
     </div>
@@ -796,15 +806,78 @@ def _render_frames_with_playwright(
     return frame_paths
 
 
+def compute_synced_timeline(
+    audio_duration: float,
+    num_scenes: int,
+    duration_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Derive a final Shorts timeline duration strictly clamped to [min_seconds, max_seconds].
+
+    - Keeps final video strictly within [60, 178] seconds (< 180s for YouTube Shorts).
+    - Syncs beat durations evenly to the resolved final timeline.
+    - Applies gentle audio-aware pacing: pads short audio to min_seconds, or gently speeds up
+      slightly long audio (up to max_audio_tempo, default 1.35x) so Tavi's voiceover completes.
+    """
+    policy = duration_policy or {}
+    min_sec = float(policy.get("min_seconds", 60.0))
+    max_sec = min(float(policy.get("max_seconds", 178.0)), 178.0)
+    max_tempo = float(policy.get("max_audio_tempo", 1.35))
+    raw_audio = max(float(audio_duration), 0.1)
+    safe_scenes = max(int(num_scenes), 1)
+
+    pad_audio = False
+    trim_audio = False
+    audio_tempo = 1.0
+    pacing_mode = "exact_audio_sync"
+
+    if raw_audio < min_sec:
+        final_duration = min_sec
+        pad_audio = True
+        pacing_mode = "padded_to_min_seconds"
+    elif raw_audio > max_sec:
+        needed_tempo = raw_audio / max_sec
+        final_duration = max_sec
+        if needed_tempo <= max_tempo:
+            audio_tempo = round(needed_tempo, 4)
+            pacing_mode = "gentle_atempo_to_max_seconds"
+        else:
+            audio_tempo = round(max_tempo, 4)
+            trim_audio = True
+            pacing_mode = "capped_at_max_seconds_with_tempo"
+    else:
+        final_duration = raw_audio
+
+    per_beat = final_duration / safe_scenes
+    beat_durations = [round(per_beat, 3) for _ in range(safe_scenes)]
+    # Fix floating-point rounding drift on the final beat so sum == final_duration exactly.
+    drift = round(final_duration - sum(beat_durations), 3)
+    beat_durations[-1] = round(beat_durations[-1] + drift, 3)
+
+    return {
+        "raw_audio_duration_seconds": round(raw_audio, 3),
+        "final_duration_seconds": round(final_duration, 3),
+        "min_seconds": min_sec,
+        "max_seconds": max_sec,
+        "audio_tempo_factor": audio_tempo,
+        "pad_audio": pad_audio,
+        "trim_audio": trim_audio,
+        "pacing_mode": pacing_mode,
+        "beat_durations": beat_durations,
+    }
+
+
 def _assemble_video_ffmpeg(
     ffmpeg_bin: str,
     frame_paths: list[Path],
     audio_path: Path,
-    scene_duration: float,
+    beat_durations: list[float],
+    final_duration: float,
     output_video: Path,
     vg_cfg: dict[str, Any],
+    audio_tempo: float = 1.0,
+    pad_audio: bool = False,
 ) -> None:
-    """Assemble scene PNGs + audio into 1080x1920 H.264 yuv420p MP4 via ffmpeg."""
+    """Assemble scene PNGs + audio-synced pacing into 1080x1920 H.264 yuv420p MP4 via ffmpeg."""
     ensure_dir(output_video.parent)
     width = int(vg_cfg.get("width", 1080))
     height = int(vg_cfg.get("height", 1920))
@@ -818,17 +891,22 @@ def _assemble_video_ffmpeg(
 
     concat_file = output_video.parent / "frames" / "concat_list.txt"
     lines: list[str] = []
-    for fp in frame_paths:
+    for fp, dur in zip(frame_paths, beat_durations):
         safe_fp = fp.resolve().as_posix().replace("'", "'\\''")
         lines.append(f"file '{safe_fp}'")
-        lines.append(f"duration {scene_duration:.3f}")
+        lines.append(f"duration {max(dur, 0.5):.3f}")
     # Repeat final frame per ffmpeg concat demuxer specification
     last_fp = frame_paths[-1].resolve().as_posix().replace("'", "'\\''")
     lines.append(f"file '{last_fp}'")
     concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # Subtle dynamic scaling/padding guarantees exact 1080x1920 even dimensions + yuv420p
     vf = f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format={pix_fmt}"
+    af_filters: list[str] = []
+    if audio_tempo and abs(audio_tempo - 1.0) > 0.005:
+        af_filters.append(f"atempo={audio_tempo:.4f}")
+    if pad_audio:
+        af_filters.append(f"apad=whole_dur={final_duration:.3f}")
+
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -842,29 +920,36 @@ def _assemble_video_ffmpeg(
         str(audio_path),
         "-vf",
         vf,
-        "-r",
-        str(fps),
-        "-c:v",
-        codec,
-        "-preset",
-        preset,
-        "-crf",
-        crf,
-        "-pix_fmt",
-        pix_fmt,
-        "-c:a",
-        audio_codec,
-        "-b:a",
-        audio_bitrate,
-        "-movflags",
-        "+faststart",
-        "-shortest",
-        str(output_video),
     ]
+    if af_filters:
+        cmd.extend(["-af", ",".join(af_filters)])
+    cmd.extend(
+        [
+            "-t",
+            f"{final_duration:.3f}",
+            "-r",
+            str(fps),
+            "-c:v",
+            codec,
+            "-preset",
+            preset,
+            "-crf",
+            crf,
+            "-pix_fmt",
+            pix_fmt,
+            "-c:a",
+            audio_codec,
+            "-b:a",
+            audio_bitrate,
+            "-movflags",
+            "+faststart",
+            str(output_video),
+        ]
+    )
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}): {proc.stderr[-1000:]}")
-    logger.info("Assembled H.264 yuv420p Short: %s", output_video)
+    logger.info("Assembled H.264 yuv420p Short (%.2fs): %s", final_duration, output_video)
 
 
 def run_video_generator(
@@ -872,9 +957,10 @@ def run_video_generator(
     dry_run: bool = False,
     scene_plan_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute Stage 3: render output.mp4 (1080x1920 H.264 yuv420p) and thumbnail.png."""
+    """Execute Stage 3: render audio-synced 60-178s output.mp4 (1080x1920 H.264 yuv420p) and thumbnail.png."""
     runs_dir = resolve_path(config.get("project", {}).get("runs_dir", "runs/latest"))
     vg_cfg = config.get("video_generator", {})
+    dur_policy = config.get("duration_policy", {})
     plan_file = scene_plan_path or (runs_dir / "scene_plan.json")
     output_video = resolve_path(vg_cfg.get("output_video", "runs/latest/output.mp4"))
     output_thumbnail = resolve_path(vg_cfg.get("output_thumbnail", "runs/latest/thumbnail.png"))
@@ -889,29 +975,46 @@ def run_video_generator(
     if not scenes:
         raise RuntimeError(f"No scenes found in {plan_file}. Run skill_builder first.")
     topic_title = plan.get("selected_trend", {}).get("title", "AP & TS Update")
-
-    base_cut = float(plan.get("cut_seconds", vg_cfg.get("scene_duration_seconds", 2.4)))
+    archetype = str(plan.get("archetype") or dur_policy.get("default_archetype", "ap_ts_explainer"))
+    target_duration = float(
+        plan.get("target_duration_seconds")
+        or dur_policy.get("archetypes", {}).get(archetype, {}).get("target_seconds")
+        or dur_policy.get("min_seconds", 60.0)
+    )
     narration = " ".join(s.get("narration", "") for s in scenes).strip()
-    target_duration = len(scenes) * base_cut
 
     if _resolve_manual_audio(audio_dir, vg_cfg) is None:
         narration = ensure_telugu_script_narration(narration, vg_cfg=vg_cfg, dry_run=dry_run)
 
+    # Dry-run synthesizes a compact audio bed to stay fast; timeline still scales cleanly to [min_seconds, max_seconds].
+    synth_duration = min(target_duration, 12.0) if dry_run else target_duration
     audio_path, audio_source = _generate_audio(
         narration_text=narration,
-        target_duration=target_duration,
+        target_duration=synth_duration,
         audio_dir=audio_dir,
         vg_cfg=vg_cfg,
         dry_run=dry_run,
     )
 
     try:
-        audio_duration = _probe_media_duration(ffprobe_bin, audio_path)
+        raw_audio_duration = _probe_media_duration(ffprobe_bin, audio_path)
     except Exception:
-        audio_duration = target_duration
+        raw_audio_duration = synth_duration
 
-    # Keep cut pacing tight (2.0-2.5s+) while matching full narration duration
-    scene_duration = max(base_cut, audio_duration / max(len(scenes), 1))
+    timeline = compute_synced_timeline(
+        audio_duration=raw_audio_duration,
+        num_scenes=len(scenes),
+        duration_policy=dur_policy,
+    )
+    logger.info(
+        "Synced timeline | archetype=%s | beats=%d | raw_audio=%.2fs | final=%.2fs | mode=%s | tempo=%.2fx",
+        archetype,
+        len(scenes),
+        timeline["raw_audio_duration_seconds"],
+        timeline["final_duration_seconds"],
+        timeline["pacing_mode"],
+        timeline["audio_tempo_factor"],
+    )
 
     frame_paths = _render_frames_with_playwright(
         scenes=scenes,
@@ -926,28 +1029,41 @@ def run_video_generator(
         ffmpeg_bin=ffmpeg_bin,
         frame_paths=frame_paths,
         audio_path=audio_path,
-        scene_duration=scene_duration,
+        beat_durations=timeline["beat_durations"],
+        final_duration=timeline["final_duration_seconds"],
         output_video=output_video,
         vg_cfg=vg_cfg,
+        audio_tempo=timeline["audio_tempo_factor"],
+        pad_audio=timeline["pad_audio"],
     )
 
     probe = _probe_video_stream(ffprobe_bin, output_video)
     stream = (probe.get("streams") or [{}])[0]
     fmt = probe.get("format") or {}
 
+    actual_dur = round(float(fmt.get("duration", 0.0)), 3)
     manifest = {
         "generated_at": utc_now_iso(),
         "mode": "dry_run" if dry_run else "live",
+        "archetype": archetype,
         "output_video": str(output_video),
         "output_thumbnail": str(output_thumbnail),
         "audio_source": audio_source,
         "scene_count": len(scenes),
-        "scene_duration_seconds": round(scene_duration, 3),
+        "raw_audio_duration_seconds": timeline["raw_audio_duration_seconds"],
+        "final_duration_seconds": timeline["final_duration_seconds"],
+        "audio_tempo_factor": timeline["audio_tempo_factor"],
+        "pacing_mode": timeline["pacing_mode"],
+        "beat_durations": timeline["beat_durations"],
+        "duration_policy": {
+            "min_seconds": timeline["min_seconds"],
+            "max_seconds": timeline["max_seconds"],
+        },
         "video_codec": stream.get("codec_name"),
         "pixel_format": stream.get("pix_fmt"),
         "width": stream.get("width"),
         "height": stream.get("height"),
-        "duration_seconds": round(float(fmt.get("duration", 0.0)), 3),
+        "duration_seconds": actual_dur,
         "video_size_bytes": int(fmt.get("size", output_video.stat().st_size)),
         "thumbnail_size_bytes": int(output_thumbnail.stat().st_size),
     }
@@ -955,21 +1071,24 @@ def run_video_generator(
     manifest_path = runs_dir / "render_manifest.json"
     write_json(manifest_path, manifest)
 
-    # Hard verification of requested encoding spec
+    # Hard verification of requested encoding & Shorts duration specs (<180s)
     if manifest["width"] != 1080 or manifest["height"] != 1920:
         raise RuntimeError(f"Expected 1080x1920 video, got {manifest['width']}x{manifest['height']}")
     if manifest["video_codec"] != "h264" or manifest["pixel_format"] != "yuv420p":
         raise RuntimeError(
             f"Expected H.264/yuv420p, got {manifest['video_codec']}/{manifest['pixel_format']}"
         )
+    if manifest["duration_seconds"] >= 180.0:
+        raise RuntimeError(f"Video duration {manifest['duration_seconds']}s exceeds YouTube Shorts 180s limit!")
 
     logger.info(
-        "Validated Short: %dx%d %s/%s, %.2fs, %.2f MB | Thumb: %d bytes",
+        "Validated Short: %dx%d %s/%s, %.2fs (archetype=%s), %.2f MB | Thumb: %d bytes",
         manifest["width"],
         manifest["height"],
         manifest["video_codec"],
         manifest["pixel_format"],
         manifest["duration_seconds"],
+        archetype,
         manifest["video_size_bytes"] / (1024 * 1024),
         manifest["thumbnail_size_bytes"],
     )

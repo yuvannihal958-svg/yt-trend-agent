@@ -1,23 +1,25 @@
 # Active Trend Skill — AP & TS YouTube Shorts Explainer
 
-> **Auto-generated:** `2027-01-01T05:55:04Z`  
+> **Auto-generated:** `2027-01-01T06:29:59Z`  
 > **Source Mode:** `dry_run`  
 > **Region Lock:** Andhra Pradesh (AP) & Telangana (TS) ONLY
 
 ## 1. Selected #1 Trend Brief
 - **Title:** Hyderabad Metro Phase 2 New Routes Explained | Airport & Old City Update
+- **Archetype:** `engineering_build`
 - **Badge:** `TELANGANA FOCUS`
 - **Matched AP/TS Signals:** telangana, hyderabad, hitec city, hyderabad metro
 - **Composite Score:** `88.16`
-- **Velocity:** `30,666.5` views/hr | Like/View: `6.09%` | Sub Velocity: `0.2453`
+- **Velocity:** `30,666.0` views/hr | Like/View: `6.09%` | Sub Velocity: `0.2453`
 - **Source Video:** https://www.youtube.com/watch?v=dryrun_hyd_metro_01
 
-## 2. 9:16 Vertical Pacing & Editing Rules
+## 2. Dynamic Duration & 9:16 Pacing Rules
 - **Canvas:** `1080x1920` (9:16 vertical, H.264, `yuv420p`, 30 fps)
-- **Cut Rhythm:** Strict **`2.0s – 2.5s`** visual cut cadence (active: `2.4s` per beat)
-- **Base Visual Runtime:** `~19.2s` (auto-syncs to voiceover length when TTS runs)
+- **Allowed Shorts Range:** **`60s – 178s`** (strictly `< 180s`)
+- **Archetype Target (`engineering_build`):** **`135s`** across **`12` beats** (policy allows `6–15` beats)
+- **Final Sync Rule:** Video renderer derives final timeline directly from generated/manual Telugu audio length, clamped safely to `[60s, 178s]`
+- **Planned Base Runtime:** `~135.0s` (micro visual cut cadence: `2.0s – 2.5s`)
 - **Language Style:** Native Telugu Unicode script (తెలుగు లిపి) narration only — never Tenglish
-- **Zero Static Frames:** Every cut changes accent color, metric card, or focal headline to retain viewers past 3s.
 
 ## 3. High-Retention Hook Rules (0.0s – 2.5s)
 1. **Open mid-insight:** Never say "Hello friends" or show a slow intro logo.
@@ -32,17 +34,21 @@
 - **Caption Bursts:** Max **5–7 words** per pill, high-contrast `#FFFFFF` / `#FFD166` text on dark frosted container
 - **Telugu Script Support:** Use Unicode-safe stack `'Noto Sans Telugu', 'Nirmala UI', sans-serif`
 
-## 5. Active Beat Sheet
-| Beat | Time Window | Role | On-Screen Headline | Caption Burst |
-| --- | --- | --- | --- | --- |
-| 1 | `0.0s - 2.4s` | **HOOK** | WAIT — Hyderabad Metro Phase 2 New Routes? | ఇది చాలా మంది మిస్ అవుతున్నారు! |
-| 2 | `2.4s - 4.8s` | **CONTEXT** | Focus: Telangana, Hyderabad, Hitec City | అసలు ఏం జరుగుతోంది? |
-| 3 | `4.8s - 7.2s` | **POINT 1** | Fast-Track Execution | రోజువారీ జీవితంపై ప్రత్యక్ష ప్రభావం. |
-| 4 | `7.2s - 9.6s` | **POINT 2** | Local Buzz & Sentiment | విద్యార్థులు, ప్రజల స్పందన. |
-| 5 | `9.6s - 12.0s` | **DATA CARD** | What Changed Today? | పుకార్లు కాకుండా నిజాలు చూద్దాం. |
-| 6 | `12.0s - 14.4s` | **AP/TS IMPACT** | Who Wins & Who Waits? | ప్రయాణికులు, యువత మరియు వ్యాపారులు. |
-| 7 | `14.4s - 16.8s` | **TAKEAWAY** | Watch Official Signals | అధికారిక ప్రకటనలను మాత్రమే నమ్మండి. |
-| 8 | `16.8s - 19.2s` | **CTA** | Meeku Em Anipisthondi? | మీ ఊరు కామెంట్ చేయండి + సబ్‌స్క్రైబ్! |
+## 5. Active Beat Sheet (`12` Beats, Visual Cues)
+| Beat | Time Window | Role | Camera / Cutaway Layer | Hazard Highlight | Payoff | Caption Burst |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `0.0s - 11.2s` | **HOOK** | `push_in_macro` / `outer_shell` | `attention_spike` | `hook_question` | ఇది చాలా మంది మిస్ అవుతున్నారు! |
+| 2 | `11.2s - 22.5s` | **CONTEXT** | `orbit_left_30` / `map_overlay` | `none` | `context_anchor` | అసలు ఏం జరుగుతోంది? |
+| 3 | `22.5s - 33.8s` | **CUTAWAY OPEN** | `pan_reveal_right` / `internal_mechanism` | `none` | `reveal_structure` | లోపల అసలు నిర్మాణం ఇదే! |
+| 4 | `33.8s - 45.0s` | **KEY SHIFT** | `dolly_zoom_in` / `primary_corridor` | `load_pressure` | `reveal_stat` | రోజువారీ జీవితంపై ప్రత్యక్ష ప్రభావం. |
+| 5 | `45.0s - 56.2s` | **CONTRAST** | `split_slide_lr` / `cross_section_dual` | `none` | `contrast_split` | పాత విధానానికి కొత్త దానికి తేడా. |
+| 6 | `56.2s - 67.5s` | **DATA CARD** | `slow_tilt_up` / `data_hud` | `none` | `proof_point` | పుకార్లు కాకుండా నిజాలు చూద్దాం. |
+| 7 | `67.5s - 78.8s` | **BOTTLENECK** | `tight_macro_shake` / `stress_joint` | `bottleneck_warning` | `hazard_reveal` | అడ్డంకులు ఇక్కడే మొదలవుతాయి! |
+| 8 | `78.8s - 90.0s` | **CORE MECHANIC** | `orbit_right_45` / `cross_section_core` | `none` | `aha_moment` | ఈ దశ పూర్తయితే మొత్తం మారుతుంది. |
+| 9 | `90.0s - 101.2s` | **LOCAL IMPACT** | `crane_rise_wide` / `city_network` | `none` | `impact_summary` | ప్రయాణికులు, యువత మరియు వ్యాపారులు. |
+| 10 | `101.2s - 112.5s` | **COST & SCALE** | `zoom_out_context` / `system_diagram` | `budget_watch` | `scale_reveal` | చిన్న మార్పే పెద్ద ఫలితం ఇస్తుంది. |
+| 11 | `112.5s - 123.8s` | **FAILURE CHECK** | `snap_zoom_out` / `safety_valve` | `thermal_or_failure_risk` | `failsafe_twist` | భద్రత కోసం బ్యాకప్ వ్యవస్థ ఇదే. |
+| 12 | `123.8s - 135.0s` | **CTA** | `pullback_hero` / `full_hero` | `none` | `final_cta` | మీ ఊరు కామెంట్ చేయండి + సబ్‌స్క్రైబ్! |
 
 ## 6. Thumbnail & Compliance Rules
 - **Thumbnail:** `1280x720` (`< 2 MB`), max 3–5 bold words, unmistakable AP/TS badge, high color contrast.
