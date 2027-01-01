@@ -44,6 +44,11 @@ jobs:
       YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
       YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
       YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TTS_PROVIDER: ${{ vars.TTS_PROVIDER || 'auto' }}
+      GEMINI_TTS_MODEL: ${{ vars.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts' }}
+      GEMINI_TTS_VOICE: ${{ vars.GEMINI_TTS_VOICE || 'Tavi' }}
+      MANUAL_AUDIO_PATH: ${{ vars.MANUAL_AUDIO_PATH || '' }}
       AUTO_PUBLISH_AFTER_CHECK: ${{ inputs.auto_publish_after_check || vars.AUTO_PUBLISH_AFTER_CHECK || 'false' }}
       CHANNEL_PHONE_VERIFIED: ${{ vars.CHANNEL_PHONE_VERIFIED || 'true' }}
       NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}

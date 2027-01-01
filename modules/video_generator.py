@@ -1,10 +1,13 @@
-"""Stage 3: Headless 9:16 Video & Thumbnail Renderer (Playwright/Chromium + edge-tts + ffmpeg)."""
+"""Stage 3: Headless 9:16 Video & Thumbnail Renderer (Playwright/Chromium + Gemini/edge-tts + ffmpeg)."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import math
+import os
+import re
 import shutil
 import struct
 import subprocess
@@ -377,6 +380,137 @@ def _synthesize_fallback_wav(output_wav: Path, duration_seconds: float, sample_r
     return output_wav
 
 
+GEMINI_TTS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+MANUAL_AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
+
+
+def _clean_env_secret(name: str) -> str:
+    """Read an environment variable and strip accidental whitespace/newlines/quotes."""
+    raw = re.sub(r"\s+", "", os.getenv(name, ""))
+    if len(raw) >= 2 and ((raw[0] == '"' and raw[-1] == '"') or (raw[0] == "'" and raw[-1] == "'")):
+        raw = raw[1:-1]
+    return raw
+
+
+def _resolve_manual_audio(audio_dir: Path, vg_cfg: dict[str, Any]) -> Path | None:
+    """Locate an optional manually supplied voiceover file for the current run."""
+    configured = (
+        os.getenv("MANUAL_AUDIO_PATH", "").strip()
+        or str(vg_cfg.get("manual_audio_path") or "").strip()
+    )
+    if configured:
+        candidate = resolve_path(configured)
+        if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+        logger.warning(
+            "MANUAL_AUDIO_PATH '%s' does not exist or is empty; falling back to TTS.",
+            candidate,
+        )
+
+    for ext in MANUAL_AUDIO_EXTENSIONS:
+        auto_file = audio_dir / f"manual{ext}"
+        if auto_file.exists() and auto_file.is_file() and auto_file.stat().st_size > 0:
+            return auto_file
+    return None
+
+
+def _parse_pcm_sample_rate(mime_type: str, default_rate: int = 24000) -> int:
+    """Extract PCM sample rate from mimeType like `audio/pcm;rate=24000`."""
+    match = re.search(r"rate=(\d+)", mime_type or "", flags=re.IGNORECASE)
+    if match:
+        try:
+            rate = int(match.group(1))
+            if 8000 <= rate <= 96000:
+                return rate
+        except ValueError:
+            pass
+    return default_rate
+
+
+def _write_pcm_to_wav(pcm_bytes: bytes, out_wav: Path, sample_rate: int = 24000, channels: int = 1) -> Path:
+    """Wrap raw 16-bit signed little-endian PCM bytes into a playable WAV file."""
+    ensure_dir(out_wav.parent)
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return out_wav
+
+
+def _build_gemini_tts_payload(text: str, voice_name: str, style_prompt: str = "") -> dict[str, Any]:
+    """Build Gemini REST `generateContent` payload requesting audio output with a prebuilt voice."""
+    spoken_text = f"{style_prompt.strip()}\n\n{text.strip()}" if style_prompt.strip() else text.strip()
+    return {
+        "contents": [{"parts": [{"text": spoken_text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice_name,
+                    }
+                }
+            },
+        },
+    }
+
+
+def _extract_gemini_audio(response_json: dict[str, Any]) -> tuple[bytes, str]:
+    """Extract decoded audio bytes and mimeType from a Gemini TTS REST JSON response."""
+    candidates = response_json.get("candidates") or []
+    for cand in candidates:
+        parts = ((cand.get("content") or {}).get("parts")) or []
+        for part in parts:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, dict) and inline.get("data"):
+                mime_type = str(inline.get("mimeType") or inline.get("mime_type") or "audio/pcm;rate=24000")
+                return base64.b64decode(inline["data"]), mime_type
+    raise RuntimeError("Gemini TTS response contained no inline audio data.")
+
+
+def _generate_gemini_tts(
+    text: str,
+    api_key: str,
+    model: str,
+    voice_name: str,
+    audio_dir: Path,
+    style_prompt: str = "",
+    timeout_seconds: int = 90,
+) -> Path:
+    """Call Google AI Studio / Gemini TTS REST API and save output audio to audio_dir."""
+    import requests
+
+    url = f"{GEMINI_TTS_BASE_URL}/{model}:generateContent"
+    payload = _build_gemini_tts_payload(text=text, voice_name=voice_name, style_prompt=style_prompt)
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=timeout_seconds)
+    if resp.status_code != 200:
+        safe_err = resp.text.replace(api_key, "***")[:400] if api_key else resp.text[:400]
+        raise RuntimeError(f"Gemini TTS HTTP {resp.status_code} ({model}/{voice_name}): {safe_err}")
+
+    audio_bytes, mime_type = _extract_gemini_audio(resp.json())
+    mime_lower = mime_type.lower()
+    if "pcm" in mime_lower or "l16" in mime_lower:
+        out_path = audio_dir / "voiceover_gemini.wav"
+        sample_rate = _parse_pcm_sample_rate(mime_type, default_rate=24000)
+        return _write_pcm_to_wav(audio_bytes, out_path, sample_rate=sample_rate)
+
+    if "mpeg" in mime_lower or "mp3" in mime_lower:
+        ext = ".mp3"
+    elif "ogg" in mime_lower:
+        ext = ".ogg"
+    else:
+        ext = ".wav"
+    out_path = audio_dir / f"voiceover_gemini{ext}"
+    ensure_dir(audio_dir)
+    out_path.write_bytes(audio_bytes)
+    return out_path
+
+
 async def _generate_edge_tts_async(text: str, voice: str, rate: str, out_mp3: Path) -> None:
     import edge_tts
 
@@ -391,20 +525,75 @@ def _generate_audio(
     vg_cfg: dict[str, Any],
     dry_run: bool,
 ) -> tuple[Path, str]:
-    """Generate free voiceover with edge-tts, falling back to local WAV if offline/dry-run."""
+    """Resolve run audio: manual file -> Gemini TTS ('Tavi') -> edge-tts -> local ambient WAV."""
     ensure_dir(audio_dir)
-    if vg_cfg.get("enable_tts", True) and not dry_run:
-        try:
-            voice = vg_cfg.get("tts_voice_en_in", "en-IN-PrabhatNeural")
-            rate = vg_cfg.get("tts_rate", "+12%")
-            out_mp3 = audio_dir / "voiceover.mp3"
-            asyncio.run(_generate_edge_tts_async(narration_text, voice, rate, out_mp3))
-            if out_mp3.exists() and out_mp3.stat().st_size > 1000:
-                logger.info("Generated edge-tts voiceover (%s): %s", voice, out_mp3)
-                return out_mp3, f"edge-tts:{voice}"
-        except Exception as exc:
-            logger.warning("edge-tts voiceover failed (%s); falling back to local ambient WAV.", exc)
 
+    # 1. Manual audio override takes top priority if provided for this run.
+    manual_audio = _resolve_manual_audio(audio_dir, vg_cfg)
+    if manual_audio is not None:
+        logger.info("Using manual voiceover file override: %s", manual_audio)
+        return manual_audio, f"manual_file:{manual_audio.name}"
+
+    enable_tts = bool(vg_cfg.get("enable_tts", True))
+    provider = (os.getenv("TTS_PROVIDER", "").strip() or str(vg_cfg.get("tts_provider", "auto"))).lower()
+    gemini_key = _clean_env_secret("GEMINI_API_KEY") or _clean_env_secret("GOOGLE_AI_API_KEY")
+    gemini_model = os.getenv("GEMINI_TTS_MODEL", "").strip() or str(
+        vg_cfg.get("gemini_tts_model", "gemini-3.8-flash-tts")
+    )
+    gemini_voice = os.getenv("GEMINI_TTS_VOICE", "").strip() or str(
+        vg_cfg.get("gemini_tts_voice", "Tavi")
+    )
+    gemini_style = os.getenv("GEMINI_TTS_STYLE", "").strip() or str(
+        vg_cfg.get("gemini_tts_style", "")
+    )
+
+    if enable_tts and not dry_run:
+        # 2. Google AI Studio / Gemini TTS (default voice: "Tavi").
+        if provider in {"auto", "gemini"} and gemini_key:
+            try:
+                out_gemini = _generate_gemini_tts(
+                    text=narration_text,
+                    api_key=gemini_key,
+                    model=gemini_model,
+                    voice_name=gemini_voice,
+                    audio_dir=audio_dir,
+                    style_prompt=gemini_style,
+                    timeout_seconds=int(vg_cfg.get("gemini_tts_timeout_seconds", 90)),
+                )
+                if out_gemini.exists() and out_gemini.stat().st_size > 1000:
+                    logger.info(
+                        "Generated Gemini TTS voiceover (model=%s, voice=%s): %s",
+                        gemini_model,
+                        gemini_voice,
+                        out_gemini,
+                    )
+                    return out_gemini, f"gemini-tts:{gemini_model}:{gemini_voice}"
+            except Exception as exc:
+                logger.warning(
+                    "Gemini TTS (%s/%s) failed (%s); falling back cleanly to edge-tts.",
+                    gemini_model,
+                    gemini_voice,
+                    exc,
+                )
+        elif provider == "gemini" and not gemini_key:
+            logger.warning(
+                "TTS_PROVIDER=gemini requested but GEMINI_API_KEY is missing; falling back cleanly to edge-tts."
+            )
+
+        # 3. Free edge-tts fallback.
+        if provider in {"auto", "gemini", "edge", "edge-tts"}:
+            try:
+                voice = vg_cfg.get("tts_voice_en_in", "en-IN-PrabhatNeural")
+                rate = vg_cfg.get("tts_rate", "+12%")
+                out_mp3 = audio_dir / "voiceover.mp3"
+                asyncio.run(_generate_edge_tts_async(narration_text, voice, rate, out_mp3))
+                if out_mp3.exists() and out_mp3.stat().st_size > 1000:
+                    logger.info("Generated edge-tts voiceover (%s): %s", voice, out_mp3)
+                    return out_mp3, f"edge-tts:{voice}"
+            except Exception as exc:
+                logger.warning("edge-tts voiceover failed (%s); falling back to local ambient WAV.", exc)
+
+    # 4. Offline / dry-run ambient WAV fallback.
     out_wav = audio_dir / "ambient_bed.wav"
     _synthesize_fallback_wav(out_wav, target_duration)
     mode_label = "local_synth_wav_dry_run" if dry_run else "local_synth_wav_fallback"
