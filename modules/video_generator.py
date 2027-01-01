@@ -382,6 +382,101 @@ def _synthesize_fallback_wav(output_wav: Path, duration_seconds: float, sample_r
 
 GEMINI_TTS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 MANUAL_AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
+TELUGU_CHAR_RE = re.compile(r"[\u0C00-\u0C7F]")
+LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+
+
+def validate_telugu_script(text: str) -> tuple[bool, str]:
+    """Verify narration is strictly native Telugu Unicode script (తెలుగు లిపి) with zero Latin letters."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False, "Narration text is empty."
+    latin_hits = LATIN_LETTER_RE.findall(cleaned)
+    if latin_hits:
+        sample = "".join(latin_hits[:12])
+        return False, (
+            f"Narration contains disallowed Latin/Tenglish characters (sample='{sample}'). "
+            "All TTS narration must use native Telugu Unicode script (తెలుగు లిపి) only."
+        )
+    telugu_count = len(TELUGU_CHAR_RE.findall(cleaned))
+    if telugu_count < 5:
+        return False, (
+            f"Narration contains only {telugu_count} Telugu Unicode characters; "
+            "expected native Telugu script (తెలుగు లిపి)."
+        )
+    return True, "ok"
+
+
+def _rewrite_to_telugu_script_via_gemini(
+    text: str,
+    api_key: str,
+    model: str = "gemini-2.5-flash",
+    timeout_seconds: int = 45,
+) -> str:
+    """Convert any Tenglish/English narration text into pure native Telugu Unicode script via Gemini."""
+    import requests
+
+    url = f"{GEMINI_TTS_BASE_URL}/{model}:generateContent"
+    prompt = (
+        "Rewrite the following short-video narration into natural, engaging, spoken Telugu "
+        "using ONLY native Telugu Unicode script (తెలుగు లిపి). "
+        "STRICT RULES:\n"
+        "- Do NOT use any English words or Latin letters (A-Z, a-z) anywhere.\n"
+        "- Do NOT transliterate Telugu into English letters (no Tenglish).\n"
+        "- Keep numbers, spaces, and basic punctuation only where helpful.\n"
+        "- Return ONLY the final spoken Telugu narration text, with no quotes or explanation.\n\n"
+        f"INPUT:\n{text.strip()}"
+    )
+    resp = requests.post(
+        url,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        json={"contents": [{"parts": [{"text": prompt}]}]},
+        timeout=timeout_seconds,
+    )
+    if resp.status_code != 200:
+        safe_err = resp.text.replace(api_key, "***")[:300] if api_key else resp.text[:300]
+        raise RuntimeError(f"Gemini Telugu rewrite HTTP {resp.status_code}: {safe_err}")
+
+    candidates = resp.json().get("candidates") or []
+    for cand in candidates:
+        parts = ((cand.get("content") or {}).get("parts")) or []
+        for part in parts:
+            if isinstance(part.get("text"), str) and part["text"].strip():
+                return part["text"].strip()
+    raise RuntimeError("Gemini Telugu rewrite returned empty text.")
+
+
+def ensure_telugu_script_narration(
+    narration_text: str,
+    vg_cfg: dict[str, Any],
+    dry_run: bool = False,
+) -> str:
+    """Ensure narration sent to TTS is strictly native Telugu Unicode script (never Tenglish)."""
+    if not bool(vg_cfg.get("enforce_telugu_script_tts", True)):
+        return (narration_text or "").strip()
+
+    is_valid, reason = validate_telugu_script(narration_text)
+    if is_valid:
+        return narration_text.strip()
+
+    gemini_key = _clean_env_secret("GEMINI_API_KEY") or _clean_env_secret("GOOGLE_AI_API_KEY")
+    text_model = os.getenv("GEMINI_TEXT_MODEL", "").strip() or str(
+        vg_cfg.get("gemini_text_model", "gemini-2.5-flash")
+    )
+    if not dry_run and gemini_key:
+        logger.warning("Non-Telugu narration detected (%s); rewriting to native Telugu script via %s...", reason, text_model)
+        rewritten = _rewrite_to_telugu_script_via_gemini(
+            narration_text,
+            api_key=gemini_key,
+            model=text_model,
+        )
+        ok_after, reason_after = validate_telugu_script(rewritten)
+        if ok_after:
+            logger.info("Successfully converted narration to pure native Telugu Unicode script.")
+            return rewritten
+        raise ValueError(f"Gemini Telugu conversion failed validation: {reason_after}")
+
+    raise ValueError(reason)
 
 
 def _clean_env_secret(name: str) -> str:
@@ -439,8 +534,13 @@ def _write_pcm_to_wav(pcm_bytes: bytes, out_wav: Path, sample_rate: int = 24000,
 
 
 def _build_gemini_tts_payload(text: str, voice_name: str, style_prompt: str = "") -> dict[str, Any]:
-    """Build Gemini REST `generateContent` payload requesting audio output with a prebuilt voice."""
-    spoken_text = f"{style_prompt.strip()}\n\n{text.strip()}" if style_prompt.strip() else text.strip()
+    """Build Gemini REST `generateContent` payload requesting native Telugu audio output."""
+    default_rule = (
+        "Read the following script purely in natural spoken Telugu (తెలుగు లిపి). "
+        "Maintain crisp, engaging vertical-short pacing with authentic Telugu pronunciation."
+    )
+    effective_style = style_prompt.strip() or default_rule
+    spoken_text = f"{effective_style}\n\n{text.strip()}"
     return {
         "contents": [{"parts": [{"text": spoken_text}]}],
         "generationConfig": {
@@ -548,6 +648,9 @@ def _generate_audio(
     )
 
     if enable_tts and not dry_run:
+        # Strict gate: ALL narration passed to Gemini TTS or edge-tts MUST be pure native Telugu Unicode script.
+        narration_text = ensure_telugu_script_narration(narration_text, vg_cfg=vg_cfg, dry_run=dry_run)
+
         # 2. Google AI Studio / Gemini TTS (default voice: "Tavi").
         if provider in {"auto", "gemini"} and gemini_key:
             try:
@@ -580,10 +683,10 @@ def _generate_audio(
                 "TTS_PROVIDER=gemini requested but GEMINI_API_KEY is missing; falling back cleanly to edge-tts."
             )
 
-        # 3. Free edge-tts fallback.
+        # 3. Free edge-tts fallback using native Telugu neural voice (`te-IN-MohanNeural` by default).
         if provider in {"auto", "gemini", "edge", "edge-tts"}:
             try:
-                voice = vg_cfg.get("tts_voice_en_in", "en-IN-PrabhatNeural")
+                voice = vg_cfg.get("tts_voice_te_in", "te-IN-MohanNeural")
                 rate = vg_cfg.get("tts_rate", "+12%")
                 out_mp3 = audio_dir / "voiceover.mp3"
                 asyncio.run(_generate_edge_tts_async(narration_text, voice, rate, out_mp3))
@@ -790,6 +893,9 @@ def run_video_generator(
     base_cut = float(plan.get("cut_seconds", vg_cfg.get("scene_duration_seconds", 2.4)))
     narration = " ".join(s.get("narration", "") for s in scenes).strip()
     target_duration = len(scenes) * base_cut
+
+    if _resolve_manual_audio(audio_dir, vg_cfg) is None:
+        narration = ensure_telugu_script_narration(narration, vg_cfg=vg_cfg, dry_run=dry_run)
 
     audio_path, audio_source = _generate_audio(
         narration_text=narration,

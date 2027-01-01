@@ -190,7 +190,7 @@
     "target_duration_seconds": 42,
     "min_cut_seconds": 2.0,
     "max_cut_seconds": 2.5,
-    "language_style": "Tenglish (English clarity + relatable Telugu hooks)"
+    "language_style": "Native Telugu Unicode script (తెలుగు లిపి) narration only — never Tenglish"
   },
   "video_generator": {
     "width": 1080,
@@ -209,10 +209,12 @@
     "tts_voice_te_in": "te-IN-MohanNeural",
     "tts_rate": "+12%",
     "enable_tts": true,
+    "enforce_telugu_script_tts": true,
     "tts_provider": "auto",
     "gemini_tts_model": "gemini-3.8-flash-tts",
+    "gemini_text_model": "gemini-2.5-flash",
     "gemini_tts_voice": "Tavi",
-    "gemini_tts_style": "Read briskly in a crisp, clear, engaging vertical-short explainer tone for Andhra Pradesh and Telangana viewers.",
+    "gemini_tts_style": "Read briskly in natural, clear, engaging native Telugu (తెలుగు లిపి) only. Use authentic Telugu pronunciation for Andhra Pradesh and Telangana viewers; never speak transliterated Tenglish.",
     "gemini_tts_timeout_seconds": 90,
     "manual_audio_path": "",
     "output_video": "runs/latest/output.mp4",

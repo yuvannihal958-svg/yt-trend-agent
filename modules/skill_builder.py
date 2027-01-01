@@ -16,6 +16,113 @@ from modules.utils import (
 
 logger = get_logger("skill_builder")
 
+LATIN_RE = re.compile(r"[A-Za-z]+")
+TELUGU_CHAR_RE = re.compile(r"[\u0C00-\u0C7F]")
+
+# Phrase-first lookup mapping common AP/TS geography & explainer terms to native Telugu script.
+EN_TO_TELUGU_TERMS: list[tuple[str, str]] = [
+    ("andhra pradesh", "ఆంధ్రప్రదేశ్"),
+    ("hyderabad metro", "హైదరాబాద్ మెట్రో"),
+    ("hitec city", "హైటెక్ సిటీ"),
+    ("hitech city", "హైటెక్ సిటీ"),
+    ("old city", "పాతబస్తీ"),
+    ("outer ring road", "ఔటర్ రింగ్ రోడ్"),
+    ("coastal andhra", "కోస్తాంధ్ర"),
+    ("sri city", "శ్రీ సిటీ"),
+    ("t-hub", "టీ-హబ్"),
+    ("telangana", "తెలంగాణ"),
+    ("hyderabad", "హైదరాబాద్"),
+    ("secunderabad", "సికింద్రాబాద్"),
+    ("cyberabad", "సైబరాబాద్"),
+    ("gachibowli", "గచ్చిబౌలి"),
+    ("madhapur", "మాదాపూర్"),
+    ("amaravati", "అమరావతి"),
+    ("visakhapatnam", "విశాఖపట్నం"),
+    ("vizag", "వైజాగ్"),
+    ("vijayawada", "విజయవాడ"),
+    ("warangal", "వరంగల్"),
+    ("tirupati", "తిరుపతి"),
+    ("guntur", "గుంటూరు"),
+    ("kakinada", "కాకినాడ"),
+    ("rajahmundry", "రాజమండ్రి"),
+    ("nellore", "నెల్లూరు"),
+    ("kurnool", "కర్నూలు"),
+    ("nizamabad", "నిజామాబాద్"),
+    ("karimnagar", "కరీంనగర్"),
+    ("khammam", "ఖమ్మం"),
+    ("nalgonda", "నల్గొండ"),
+    ("kadapa", "కడప"),
+    ("anantapur", "అనంతపురం"),
+    ("polavaram", "పోలవరం"),
+    ("kaleshwaram", "కాళేశ్వరం"),
+    ("bhogapuram", "భోగాపురం"),
+    ("srisailam", "శ్రీశైలం"),
+    ("bhadrachalam", "భద్రాచలం"),
+    ("yadadri", "యాదాద్రి"),
+    ("rayalaseema", "రాయలసీమ"),
+    ("uttarandhra", "ఉత్తరాంధ్ర"),
+    ("tollywood", "టాలీవుడ్"),
+    ("tgsrtc", "టీజీఎస్ఆర్టీసీ"),
+    ("tsrtc", "టీఎస్ఆర్టీసీ"),
+    ("apsrtc", "ఏపీఎస్ఆర్టీసీ"),
+    ("ttd", "టీటీడీ"),
+    ("andhra", "ఆంధ్ర"),
+    ("telugu", "తెలుగు"),
+    ("metro", "మెట్రో"),
+    ("phase", "ఫేజ్"),
+    ("airport", "విమానాశ్రయం"),
+    ("routes", "మార్గాలు"),
+    ("route", "మార్గం"),
+    ("capital", "రాజధాని"),
+    ("project", "ప్రాజెక్టు"),
+    ("works", "పనులు"),
+    ("government", "ప్రభుత్వం"),
+    ("scheme", "పథకం"),
+    ("weather", "వాతావరణం"),
+    ("rain", "వర్షం"),
+    ("traffic", "ట్రాఫిక్"),
+    ("rail", "రైలు"),
+    ("upgrade", "అభివృద్ధి"),
+    ("startup", "స్టార్టప్"),
+    ("tech", "టెక్"),
+    ("hub", "హబ్"),
+    ("boom", "వృద్ధి"),
+    ("jobs", "ఉద్యోగాలు"),
+    ("new", "కొత్త"),
+    ("big", "పెద్ద"),
+    ("changes", "మార్పులు"),
+    ("explained", "వివరణ"),
+    ("update", "అప్డేట్"),
+    ("news", "వార్తలు"),
+    ("ai", "ఏఐ"),
+    ("it", "ఐటీ"),
+    ("ap", "ఆంధ్రప్రదేశ్"),
+    ("ts", "తెలంగాణ"),
+    ("tg", "తెలంగాణ"),
+]
+
+
+def _to_telugu_phrase(text: str, fallback: str = "ఆంధ్రప్రదేశ్ మరియు తెలంగాణ ముఖ్య అప్డేట్") -> str:
+    """Convert known AP/TS English terms to native Telugu Unicode and drop stray Latin words."""
+    if not text:
+        return fallback
+    working = text.strip()
+    for eng, tel in EN_TO_TELUGU_TERMS:
+        if " " in eng or "-" in eng:
+            working = re.sub(re.escape(eng), tel, working, flags=re.IGNORECASE)
+        else:
+            working = re.sub(rf"(?<![A-Za-z]){re.escape(eng)}(?![A-Za-z])", tel, working, flags=re.IGNORECASE)
+
+    # Remove any leftover ASCII Latin tokens so narration strictly stays in Telugu script.
+    working = LATIN_RE.sub("", working)
+    working = re.sub(r"[|#\[\](){}_/\\]+", " ", working)
+    working = re.sub(r"\s*,\s*,+", ", ", working)
+    working = re.sub(r"\s+", " ", working).strip(" ,.-:;|")
+
+    if len(TELUGU_CHAR_RE.findall(working)) < 3:
+        return fallback
+    return working
+
 
 def _clean_short_topic(title: str) -> str:
     """Strip noisy separators and extra hashtags to isolate the core topic."""
@@ -62,7 +169,7 @@ def _smart_trim_words(text: str, max_chars: int = 38) -> str:
 
 
 def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[dict[str, Any]]:
-    """Build a structured fast-paced 9:16 scene plan with 2.0-2.5s cuts."""
+    """Build a structured fast-paced 9:16 scene plan with pure native Telugu narration."""
     core_topic = _clean_short_topic(trend.get("title", "AP & TS Breaking Update"))
     hook_headline = _smart_trim_words(core_topic, max_chars=42)
     badge = _extract_region_badge(trend)
@@ -72,7 +179,16 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
     geo_hits = [g.title() for g in ap_ts.get("matched_strong_geo", [])[:3]]
     geo_line = ", ".join(geo_hits) if geo_hits else "Andhra Pradesh & Telangana"
 
-    # 8 punchy visual scenes (~2.4s each = ~19.2s base, extended slightly if TTS voiceover runs longer)
+    # Convert narration anchors strictly to native Telugu Unicode script (తెలుగు లిపి).
+    telugu_topic = _to_telugu_phrase(core_topic, fallback="ఆంధ్రప్రదేశ్ మరియు తెలంగాణ తాజా వార్త")
+    telugu_geos: list[str] = []
+    for geo in ap_ts.get("matched_strong_geo", [])[:3]:
+        mapped = _to_telugu_phrase(geo, fallback="")
+        if mapped and mapped not in telugu_geos:
+            telugu_geos.append(mapped)
+    telugu_geo_line = ", ".join(telugu_geos) if telugu_geos else "ఆంధ్రప్రదేశ్ మరియు తెలంగాణ"
+
+    # 8 punchy visual scenes (~2.4s each). ALL `narration` fields MUST remain pure Telugu Unicode.
     scenes = [
         {
             "index": 1,
@@ -80,11 +196,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": badge,
             "headline": f"WAIT — {hook_headline}?",
-            "caption": "Idhi chala mandi miss avthunnaru!",
+            "caption": "ఇది చాలా మంది మిస్ అవుతున్నారు!",
             "stat_label": "TRENDING NOW",
             "stat_value": f"{vph:,} views/hr" if vph > 0 else "LIVE UPDATE",
             "accent": "#FF4D4D",
-            "narration": f"Stop scrolling! {core_topic}. Ee update AP and Telangana lo ipudu viral avthondi.",
+            "narration": f"ఆగండి! {telugu_topic}. ఈ విషయం ఇప్పుడు ఆంధ్రప్రదేశ్ మరియు తెలంగాణలో వేగంగా వైరల్ అవుతోంది.",
         },
         {
             "index": 2,
@@ -92,11 +208,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": "WHY IT MATTERS",
             "headline": f"Focus: {geo_line}",
-            "caption": "Asalu em jaruguthondi?",
+            "caption": "అసలు ఏం జరుగుతోంది?",
             "stat_label": "REGION",
             "stat_value": "AP • TS",
             "accent": "#00D4FF",
-            "narration": f"Focus area: {geo_line}. Asalu ikkada em jaruguthondo simple ga telusukundam.",
+            "narration": f"ముఖ్యంగా {telugu_geo_line} ప్రాంతాల్లో దీని ప్రభావం ఎక్కువగా ఉంది. అసలు ఇక్కడ ఏం జరుగుతోందో సులభంగా తెలుసుకుందాం.",
         },
         {
             "index": 3,
@@ -104,11 +220,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": "KEY SHIFT #1",
             "headline": "Fast-Track Execution",
-            "caption": "Direct impact on daily life.",
+            "caption": "రోజువారీ జీవితంపై ప్రత్యక్ష ప్రభావం.",
             "stat_label": "VELOCITY",
             "stat_value": "RISING FAST",
             "accent": "#FFD166",
-            "narration": "Point one: local infrastructure, jobs, and daily travel meeda direct impact kanipisthondi.",
+            "narration": "మొదటి ముఖ్య అంశం: మౌలిక సదుపాయాలు, ఉద్యోగాలు మరియు రోజువారీ ప్రయాణంపై దీని ప్రభావం స్పష్టంగా కనిపిస్తోంది.",
         },
         {
             "index": 4,
@@ -116,11 +232,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": "KEY SHIFT #2",
             "headline": "Local Buzz & Sentiment",
-            "caption": "Students & commuters reacting.",
+            "caption": "విద్యార్థులు, ప్రజల స్పందన.",
             "stat_label": "ENGAGEMENT",
             "stat_value": f"{like_pct:.1f}% likes",
             "accent": "#06D6A0",
-            "narration": f"Point two: people across {geo_line} are actively debating what happens next, with {like_pct:.1f} percent positive response.",
+            "narration": f"రెండో అంశం: {telugu_geo_line} ప్రజలు దీనిపై పెద్ద ఎత్తున చర్చిస్తున్నారు. సుమారు {like_pct:.1f} శాతం మంది సానుకూలంగా స్పందించారు.",
         },
         {
             "index": 5,
@@ -128,11 +244,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": "REALITY CHECK",
             "headline": "What Changed Today?",
-            "caption": "Hype pakkana petti facts chuddam.",
+            "caption": "పుకార్లు కాకుండా నిజాలు చూద్దాం.",
             "stat_label": "TREND SCORE",
             "stat_value": f"{trend.get('composite_score', 0):.0f}/100",
             "accent": "#A78BFA",
-            "narration": "Hype pakkana petti facts chuddam — official timelines, funding, and ground updates are the real key.",
+            "narration": "హైప్ పక్కన పెట్టి నిజాలు చూద్దాం. అధికారిక గడువులు, నిధులు మరియు క్షేత్రస్థాయి పనులే అసలైన కీలకం.",
         },
         {
             "index": 6,
@@ -140,11 +256,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": "LOCAL IMPACT",
             "headline": "Who Wins & Who Waits?",
-            "caption": "Commuters, youth & businesses.",
+            "caption": "ప్రయాణికులు, యువత మరియు వ్యాపారులు.",
             "stat_label": "AUDIENCE",
             "stat_value": "TELUGU STATES",
             "accent": "#38BDF8",
-            "narration": "Commuters, students, and local businesses will feel the biggest shift over the coming months.",
+            "narration": "ప్రయాణికులు, విద్యార్థులు మరియు స్థానిక వ్యాపారులపై రాబోయే నెలల్లో దీని మార్పు స్పష్టంగా కనిపిస్తుంది.",
         },
         {
             "index": 7,
@@ -152,11 +268,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": "SMART TAKEAWAY",
             "headline": "Watch Official Signals",
-            "caption": "Rumors nammakandi, updates check cheyandi.",
+            "caption": "అధికారిక ప్రకటనలను మాత్రమే నమ్మండి.",
             "stat_label": "FORMAT",
             "stat_value": "60S EXPLAINER",
             "accent": "#FB7185",
-            "narration": "Smart takeaway: rumors nammakandi, always track official announcements and timeline milestones.",
+            "narration": "ముఖ్య సూచన: పుకార్లను నమ్మకండి. ఎప్పుడూ అధికారిక ప్రకటనలు మరియు గడువులను మాత్రమే గమనించండి.",
         },
         {
             "index": 8,
@@ -164,11 +280,11 @@ def build_scene_plan(trend: dict[str, Any], cut_seconds: float = 2.4) -> list[di
             "duration_sec": cut_seconds,
             "badge": "JOIN THE CHAT",
             "headline": "Meeku Em Anipisthondi?",
-            "caption": "Comment your city + Subscribe!",
+            "caption": "మీ ఊరు కామెంట్ చేయండి + సబ్‌స్క్రైబ్!",
             "stat_label": "DAILY 3 PM IST",
             "stat_value": "SUBSCRIBE",
             "accent": "#22C55E",
-            "narration": "Meeku em anipisthondi? Comment your city below, and subscribe for daily 3 PM AP and Telangana explainers!",
+            "narration": "మీకు ఏం అనిపిస్తోంది? మీ నగరం పేరు కింద కామెంట్ చేయండి. ప్రతిరోజూ మధ్యాహ్నం మూడు గంటలకు ఆంధ్రప్రదేశ్, తెలంగాణ వివరణల కోసం సబ్‌స్క్రైబ్ చేసుకోండి.",
         },
     ]
     return scenes
@@ -234,7 +350,8 @@ def run_skill_builder(
 ## 3. High-Retention Hook Rules (0.0s – 2.5s)
 1. **Open mid-insight:** Never say "Hello friends" or show a slow intro logo.
 2. **Regional anchor in frame 1:** Show `AP & TS`, `HYDERABAD`, `AMARAVATI`, or `VIZAG` badge immediately.
-3. **Curiosity + specificity:** Pair a crisp number/metric card with a sharp Tenglish micro-hook (`"Idhi chala mandi miss avthunnaru!"`).
+3. **Curiosity + specificity:** Pair a crisp number/metric card with a sharp native Telugu micro-hook (`"ఇది చాలా మంది మిస్ అవుతున్నారు!"`).
+4. **Strict Telugu Script Narration:** ALL spoken voiceover narration passed to Gemini TTS (`"Tavi"`) and `edge-tts` (`te-IN-MohanNeural`) MUST be pure native Telugu Unicode script (`తెలుగు లిపి`) — NEVER Tenglish.
 
 ## 4. Caption & Safe-Zone Rules
 - **Top Safe Margin:** `140px` clear (avoid Shorts top bar)

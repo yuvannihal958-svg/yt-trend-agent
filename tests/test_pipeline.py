@@ -14,6 +14,7 @@ import yaml
 
 from modules.publish_gate import CONTENT_ID_WARNING
 from modules.seo_generator import run_seo_generator, validate_seo_pack
+from modules.skill_builder import build_scene_plan
 from modules.trend_scanner import run_trend_scanner
 from modules.utils import PROJECT_ROOT, evaluate_ap_ts_relevance, load_config
 from modules.video_generator import (
@@ -22,6 +23,8 @@ from modules.video_generator import (
     _generate_audio,
     _parse_pcm_sample_rate,
     _write_pcm_to_wav,
+    ensure_telugu_script_narration,
+    validate_telugu_script,
 )
 from modules.zapier_mcp_uploader import (
     _build_video_body,
@@ -225,7 +228,8 @@ class TestPipelineInvariants(unittest.TestCase):
             self.assertEqual(out_path, manual_file)
             self.assertEqual(source, "manual_file:custom_voice.wav")
 
-            # 2. Gemini TTS ("Tavi") used when GEMINI_API_KEY is present
+            # 2. Gemini TTS ("Tavi") used when GEMINI_API_KEY is present (strictly pure Telugu script)
+            telugu_line = "నమస్కారం! హైదరాబాద్ మెట్రో కొత్త మార్గాల వివరాలు తెలుసుకుందాం."
             fake_gemini_out = audio_dir / "voiceover_gemini.wav"
             fake_gemini_out.write_bytes(wav_path.read_bytes())
             with patch.dict(
@@ -233,17 +237,20 @@ class TestPipelineInvariants(unittest.TestCase):
                 {"MANUAL_AUDIO_PATH": "", "GEMINI_API_KEY": "fake_key_123", "GEMINI_TTS_VOICE": "Tavi"},
                 clear=False,
             ), patch("modules.video_generator._generate_gemini_tts", return_value=fake_gemini_out) as mock_gem:
-                out_path, source = _generate_audio("hello ap ts", 3.0, audio_dir, vg_cfg, dry_run=False)
+                out_path, source = _generate_audio(telugu_line, 3.0, audio_dir, vg_cfg, dry_run=False)
             mock_gem.assert_called_once()
             self.assertEqual(mock_gem.call_args.kwargs["voice_name"], "Tavi")
+            self.assertEqual(mock_gem.call_args.kwargs["text"], telugu_line)
             self.assertEqual(out_path, fake_gemini_out)
             self.assertIn("gemini-tts:", source)
             self.assertTrue(source.endswith(":Tavi"))
 
-            # 3. Clean fallback to edge-tts when Gemini TTS raises
+            # 3. Clean fallback to edge-tts using native Telugu voice (`te-IN-MohanNeural`) when Gemini raises
             fake_edge_out = audio_dir / "voiceover.mp3"
 
             async def _fake_edge(text: str, voice: str, rate: str, out_mp3: Path) -> None:
+                self.assertEqual(voice, "te-IN-MohanNeural")
+                self.assertTrue(validate_telugu_script(text)[0])
                 out_mp3.write_bytes(b"ID3" + b"\x00" * 1500)
 
             with patch.dict(
@@ -253,9 +260,9 @@ class TestPipelineInvariants(unittest.TestCase):
             ), patch("modules.video_generator._generate_gemini_tts", side_effect=RuntimeError("quota")), patch(
                 "modules.video_generator._generate_edge_tts_async", side_effect=_fake_edge
             ):
-                out_path, source = _generate_audio("hello", 3.0, audio_dir, vg_cfg, dry_run=False)
+                out_path, source = _generate_audio(telugu_line, 3.0, audio_dir, vg_cfg, dry_run=False)
             self.assertEqual(out_path, fake_edge_out)
-            self.assertTrue(source.startswith("edge-tts:"))
+            self.assertEqual(source, "edge-tts:te-IN-MohanNeural")
 
             # 4. Clean fallback to local ambient WAV when both Gemini & edge-tts fail
             with patch.dict(
@@ -265,9 +272,40 @@ class TestPipelineInvariants(unittest.TestCase):
             ), patch("modules.video_generator._generate_gemini_tts", side_effect=RuntimeError("quota")), patch(
                 "modules.video_generator._generate_edge_tts_async", side_effect=RuntimeError("offline")
             ):
-                out_path, source = _generate_audio("hello", 1.5, audio_dir, vg_cfg, dry_run=False)
+                out_path, source = _generate_audio(telugu_line, 1.5, audio_dir, vg_cfg, dry_run=False)
             self.assertTrue(out_path.exists())
             self.assertEqual(source, "local_synth_wav_fallback")
+
+    def test_telugu_script_only_narration_validation(self) -> None:
+        # Scene plan generated from English AP/TS title must output 100% native Telugu narration
+        trend = {
+            "title": "Hyderabad Metro Phase 2 New Routes Explained | Airport & Old City Update",
+            "views_per_hour": 25000,
+            "like_to_view_ratio": 0.06,
+            "composite_score": 88.5,
+            "ap_ts_filter": {"matched_strong_geo": ["hyderabad", "telangana", "hitec city"]},
+        }
+        scenes = build_scene_plan(trend, cut_seconds=2.4)
+        self.assertEqual(len(scenes), 8)
+        for s in scenes:
+            ok, reason = validate_telugu_script(s["narration"])
+            self.assertTrue(ok, f"Scene {s['index']} narration failed Telugu-only check: {reason} | {s['narration']}")
+
+        # Tenglish and mixed Latin/Telugu narration MUST be rejected
+        ok_tenglish, _ = validate_telugu_script("Idhi chala mandi miss avthunnaru!")
+        self.assertFalse(ok_tenglish)
+        ok_mixed, _ = validate_telugu_script("ఆగండి! Hyderabad metro update.")
+        self.assertFalse(ok_mixed)
+
+        vg_cfg = dict(self.config["video_generator"])
+        with self.assertRaises(ValueError):
+            ensure_telugu_script_narration("Idhi Tenglish script", vg_cfg=vg_cfg, dry_run=True)
+
+        pure_telugu = "ఇది పూర్తిగా తెలుగు లిపిలో ఉన్న వివరణ."
+        self.assertEqual(
+            ensure_telugu_script_narration(pure_telugu, vg_cfg=vg_cfg, dry_run=True),
+            pure_telugu,
+        )
 
 
 if __name__ == "__main__":
